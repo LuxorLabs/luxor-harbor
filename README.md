@@ -58,9 +58,10 @@ Sessions are tagged `harbor` and carry the Harbor session id in their metadata.
 
 ## Faster startup
 
-Bake Docker and Docker Compose into a Luxor snapshot once per workspace, and
-every trial skips the Docker install (median setup on Terminal-Bench drops from
-28 s to 19 s):
+Bake Docker, Docker Compose and the image of the egress sidecar that enforces
+network allowlists into a Luxor snapshot once per workspace, and every trial
+skips the Docker install (median setup on Terminal-Bench drops from 28 s to
+19 s):
 
 ```bash
 uv run luxor-harbor prepare
@@ -106,12 +107,44 @@ with `lx_` or `tk_`; any other value is ignored.
 | Dockerfile tasks (built in the VM)                                | Yes                                   |
 | `network_mode = "no-network"`, including switching between phases | Yes                                   |
 | `docker-compose.yaml` tasks and `--extra-docker-compose`          | Yes                                   |
-| Network allowlists                                                | Not yet; rejected                     |
+| `network_mode = "allowlist"`, including switching between phases  | Yes; not yet in Compose tasks         |
+| Hostnames, `*.` wildcards, IPv4 addresses and CIDRs in allowlists | Yes                                   |
+| IPv6 addresses and CIDRs in `allowed_hosts`                       | No; rejected before the VM starts     |
 | GPUs, Windows                                                     | No                                    |
 | Up to 16 vCPU, 64 GB memory, 100 GB disk per trial                | Larger tasks are rejected, not shrunk |
 
+A VM has whole cores, so fractional `cpus` round up: `cpus = 0.5` gets 1 core.
+
 In Compose tasks, `no-network` takes `main` off every network, so it cannot
 reach the sidecars either; the sidecars keep their own networks.
+
+## Network allowlists
+
+When any phase of a trial uses `network_mode = "allowlist"`, the task runs
+behind Harbor's egress-control sidecar, the same one Harbor's local Docker
+environment uses. The sidecar owns the network namespace of the task container
+and only lets TCP through to allowed hostnames (matched on TLS SNI or HTTP
+`Host`) and IP ranges; DNS and ICMP stay open. Every policy switch between the
+agent and verifier phases, `public` and `no-network` included, runs
+`network-policy` inside the sidecar. Tasks that only use `public` and
+`no-network` don't start the sidecar.
+
+The VM itself is not restricted, so `docker pull`, `docker build` and package
+installs during setup still work.
+
+The sidecar adds a few seconds to each trial that uses it, less when the
+snapshot from `luxor-harbor prepare` already has its image.
+
+### Troubleshooting
+
+- **`cannot enforce network allowlists`**, or the sidecar **stopped before
+  applying the initial network policy**: the VM kernel rejected the sidecar's
+  nftables rules. The error includes the sidecar's output. The trial stops
+  before the agent runs instead of running without restrictions.
+- **An allowed host is unreachable**: allow every host the client ends up
+  talking to, including redirect targets and CDN hostnames.
+- **`network_mode='allowlist' with IPv6 ... is not supported`**: Luxor VMs have
+  no IPv6 egress; use hostnames or IPv4 entries.
 
 ## Cleanup
 

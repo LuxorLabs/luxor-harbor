@@ -25,6 +25,7 @@ import re
 import shlex
 import shutil
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, override
 from uuid import uuid4
@@ -62,6 +63,8 @@ from harbor.environments.tar_transfer import extract_dir_from_file, pack_dir_to_
 from harbor.models.task.config import NetworkMode, NetworkPolicy
 from harbor.models.trial.config import ResourceMode, ServiceVolumeConfig
 from tenki import AsyncSandbox, CommandTimeoutError
+
+from tenki_harbor import egress
 
 CONTAINER = "main"
 SNAPSHOT_ENV_VAR = "TENKI_HARBOR_SNAPSHOT_ID"
@@ -177,6 +180,8 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         disk_size_gb: int | None = None,
         max_duration_sec: int = DEFAULT_MAX_DURATION_SEC,
         base_url: str | None = None,
+        network_policy: NetworkPolicy | None = None,
+        phase_network_policies: Sequence[NetworkPolicy] = (),
         **kwargs: Any,
     ):
         if image and snapshot_id:
@@ -191,7 +196,16 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         self._max_duration_sec = int(max_duration_sec)
         self._base_url = base_url
         self._sandbox: AsyncSandbox | None = None
-        super().__init__(*args, **kwargs)
+        # Decided before super().__init__, which validates policies against capabilities.
+        self._egress_sidecar = egress.requires_sidecar(
+            [network_policy or NetworkPolicy(), *phase_network_policies]
+        )
+        super().__init__(
+            *args,
+            network_policy=network_policy,
+            phase_network_policies=phase_network_policies,
+            **kwargs,
+        )
         self._compose = _LuxorCompose(self) if self._uses_compose else None
 
     @staticmethod
@@ -213,6 +227,8 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             disable_internet=True,
             dynamic_network_policy=True,
             docker_compose=self._uses_compose,
+            # Compose tasks don't run the sidecar yet.
+            **egress.allowlist_capabilities(self._egress_sidecar and not self._uses_compose),
         )
 
     @classmethod
@@ -282,6 +298,8 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             f"mkdir -p {XFER_DIR} {BUILD_DIR}", timeout_sec=30, privileged=False, check=True
         )
         await self._host_shell(DOCKER_BOOTSTRAP, timeout_sec=BOOTSTRAP_TIMEOUT_SEC, check=True)
+        if self._egress_sidecar:
+            await self._prepare_egress_sidecar()
 
         if self._compose is not None:
             await self._compose.start(force_build)
@@ -382,23 +400,84 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         return tag
 
     async def _run_container(self, image: str) -> None:
-        await self._host_shell(f"docker rm -f {CONTAINER} >/dev/null 2>&1 || true", timeout_sec=60)
+        stale = [CONTAINER, egress.SIDECAR_CONTAINER] if self._egress_sidecar else [CONTAINER]
+        await self._host_shell(
+            f"docker rm -f {' '.join(stale)} >/dev/null 2>&1 || true", timeout_sec=60
+        )
+        run = ["docker", "run", "-d", "--name", CONTAINER]
+        if self._egress_sidecar:
+            await self._start_egress_sidecar()
+            run += egress.network_args()
         result = await self._host_exec(
-            ["docker", "run", "-d", "--name", CONTAINER, image, "sh", "-c", "sleep infinity"],
-            timeout_sec=CONTAINER_START_TIMEOUT_SEC,
+            [*run, image, "sh", "-c", "sleep infinity"], timeout_sec=CONTAINER_START_TIMEOUT_SEC
         )
         if result.return_code != 0:
             raise RuntimeError(f"docker run failed: {_tail(result)}")
-        if self.network_policy.network_mode == NetworkMode.NO_NETWORK:
+        if not self._egress_sidecar and self.network_policy.network_mode == NetworkMode.NO_NETWORK:
             await self._apply_network_policy(self.network_policy)
+
+    # ── Egress control ───────────────────────────────────────────────────
+    #
+    # Allowlists run Harbor's egress-control sidecar (see egress.py); task
+    # containers share its network namespace. Tasks that only use public and
+    # no-network skip it.
+
+    async def _prepare_egress_sidecar(self) -> None:
+        result = await self._host_shell(
+            egress.ensure_image_script(),
+            timeout_sec=round(self.task_env_config.build_timeout_sec),
+        )
+        if result.return_code != 0:
+            raise RuntimeError(f"Building the egress-control sidecar failed: {_tail(result)}")
+        if self.network_policy.network_mode != NetworkMode.PUBLIC:
+            return
+        probe = await self._host_exec(egress.kernel_probe_argv(), timeout_sec=60)
+        if probe.return_code != 0:
+            raise RuntimeError(
+                "This Luxor VM cannot enforce network allowlists: the egress-control "
+                f"sidecar's nftables rules failed to load ({_tail(probe).strip()})."
+            )
+
+    async def _start_egress_sidecar(self) -> None:
+        result = await self._host_exec(
+            egress.run_sidecar_argv(self.network_policy), timeout_sec=CONTAINER_START_TIMEOUT_SEC
+        )
+        if result.return_code != 0:
+            raise RuntimeError(f"Starting the egress-control sidecar failed: {_tail(result)}")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + egress.SIDECAR_READY_TIMEOUT_SEC
+        while True:
+            try:
+                check = await self._host_shell(
+                    egress.ready_check_script(), timeout_sec=egress.SIDECAR_READY_CHECK_TIMEOUT_SEC
+                )
+                code = check.return_code
+            except RuntimeError:  # the check itself timed out
+                code = 1
+            if code == 0:
+                return
+            if code != 1 or loop.time() >= deadline:
+                break
+            await asyncio.sleep(egress.SIDECAR_READY_POLL_SEC)
+        logs = await self._host_exec(egress.logs_argv(), timeout_sec=60)
+        state = "stopped" if code != 1 else "was not ready in time"
+        raise RuntimeError(
+            f"The egress-control sidecar {state} before applying the initial network "
+            f"policy: {_tail(logs)}"
+        )
 
     @override
     async def _apply_network_policy(self, network_policy: NetworkPolicy) -> None:
         if self._compose is not None:
             await self._compose.apply_network_policy(network_policy)
             return
-        # The container starts on the default bridge; no-network detaches it,
-        # leaving only loopback.
+        if self._egress_sidecar:
+            result = await self._host_exec(egress.apply_policy_argv(network_policy), timeout_sec=60)
+            if result.return_code != 0:
+                raise RuntimeError(f"Failed to apply network policy: {_tail(result)}")
+            return
+        # Without the sidecar the container is on the default bridge;
+        # no-network detaches it, leaving only loopback.
         match network_policy.network_mode:
             case NetworkMode.NO_NETWORK:
                 argv = ["docker", "network", "disconnect", "bridge", CONTAINER]

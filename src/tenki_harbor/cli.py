@@ -7,6 +7,7 @@ import asyncio
 
 from tenki import AsyncClient, AsyncSandbox, SandboxError
 
+from tenki_harbor import egress
 from tenki_harbor.environment import DOCKER_BOOTSTRAP, LUXOR_SNAPSHOT_ENV_VAR
 
 HARBOR_TAG = "harbor"
@@ -68,6 +69,12 @@ async def _prepare(name: str) -> int:
         if result.exit_code != 0 or result.timed_out:
             print(f"Docker install failed:\n{result.stdout_text}{result.stderr_text}")
             return 1
+        result = await sandbox.exec(
+            "bash", "-c", egress.ensure_image_script(), timeout=600, privileged=True
+        )
+        if result.exit_code != 0 or result.timed_out:
+            print(f"Building the egress sidecar failed:\n{result.stdout_text}{result.stderr_text}")
+            return 1
         snapshot = await sandbox.snapshot(name=name)
         # Wait until the snapshot restores on any host, not just the one it was taken on.
         snapshot = await AsyncClient().snapshots.wait_durable(snapshot.id, timeout=900)
@@ -86,7 +93,7 @@ def main() -> None:
     commands = parser.add_subparsers(dest="command", required=True)
     prepare = commands.add_parser(
         "prepare",
-        help="Build a Luxor snapshot with Docker and Docker Compose installed, "
+        help="Build a Luxor snapshot with Docker, Docker Compose and the egress sidecar, "
         "for faster trial startup.",
     )
     prepare.add_argument("--name", default="harbor-docker-base")
