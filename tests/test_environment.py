@@ -130,6 +130,13 @@ def test_vm_resources_follow_task(tmp_path):
     assert env._vm_disk_gb() == 30 + tenki_env.IMAGE_DISK_HEADROOM_GB
 
 
+@pytest.mark.parametrize(("cpus", "cores"), [(0.5, 1), (2.5, 3)])
+async def test_fractional_cpus_round_up_to_whole_cores(tmp_path, cpus, cores):
+    env = make_env(tmp_path, cpus=cpus)
+    await started(env)
+    assert FakeSandbox.create_kwargs["cpu_cores"] == cores
+
+
 def test_vm_disk_has_a_floor_and_can_be_overridden(tmp_path):
     assert make_env(tmp_path / "a", storage_mb=1024)._vm_disk_gb() == tenki_env.DEFAULT_DISK_GB
     env = make_env(tmp_path / "b", env_kwargs={"disk_size_gb": 50})
