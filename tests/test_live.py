@@ -1,6 +1,6 @@
 """Live tests against Luxor production.
 
-Run with ``TENKI_API_KEY=... uv run pytest -m live``. Each test creates and
+Run with ``LUXOR_API_KEY=... uv run pytest -m live``. Each test creates and
 terminates real VMs.
 """
 
@@ -10,13 +10,13 @@ from pathlib import Path
 import pytest
 from harbor.models.task.config import EnvironmentConfig, NetworkMode, NetworkPolicy
 from harbor.models.trial.paths import TrialPaths
-from tenki import AsyncClient
+from luxor_ai import AsyncClient
 
-from tenki_harbor import TenkiEnvironment
+from luxor_harbor import LuxorEnvironment
 
 pytestmark = [
     pytest.mark.live,
-    pytest.mark.skipif(not os.environ.get("TENKI_API_KEY"), reason="TENKI_API_KEY not set"),
+    pytest.mark.skipif(not os.environ.get("LUXOR_API_KEY"), reason="LUXOR_API_KEY not set"),
 ]
 
 # A real Terminal-Bench 2.0 image.
@@ -32,7 +32,7 @@ def make_env(
     network_policy: NetworkPolicy | None = None,
     phase_network_policies: list[NetworkPolicy] = (),
     **config,
-) -> TenkiEnvironment:
+) -> LuxorEnvironment:
     env_dir = tmp_path / "environment"
     env_dir.mkdir()
     if dockerfile:
@@ -41,7 +41,7 @@ def make_env(
         (env_dir / "docker-compose.yaml").write_text(compose)
     trial_paths = TrialPaths(tmp_path / "trial")
     trial_paths.mkdir()
-    return TenkiEnvironment(
+    return LuxorEnvironment(
         environment_dir=env_dir,
         environment_name=name,
         session_id=f"live-{name}",

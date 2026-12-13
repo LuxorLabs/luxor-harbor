@@ -8,10 +8,8 @@ every Harbor operation is routed to that container with ``docker exec`` /
 ``extra_docker_compose``) run their whole stack with ``docker compose`` in the
 VM instead, through Harbor's shared ``DinDComposeOps`` layer.
 
-Use with ``harbor run -e luxor_harbor:LuxorEnvironment``; the earlier
-``tenki_harbor:TenkiEnvironment`` still works. Auth comes from
-``LUXOR_API_KEY`` (or ``LUXOR_AUTH_TOKEN``), else ``TENKI_API_KEY`` (or
-``TENKI_AUTH_TOKEN``).
+Use with ``harbor run -e luxor_harbor:LuxorEnvironment``. Auth comes from
+``LUXOR_AUTH_TOKEN`` or ``LUXOR_API_KEY``.
 """
 
 from __future__ import annotations
@@ -62,31 +60,26 @@ from harbor.environments.docker.compose_env import (
 from harbor.environments.tar_transfer import extract_dir_from_file, pack_dir_to_file
 from harbor.models.task.config import NetworkMode, NetworkPolicy
 from harbor.models.trial.config import ResourceMode, ServiceVolumeConfig
-from tenki import AsyncSandbox, CommandTimeoutError
+from luxor_ai import AsyncSandbox, CommandTimeoutError
 
-from tenki_harbor import egress
+from luxor_harbor import egress
 
 CONTAINER = "main"
-SNAPSHOT_ENV_VAR = "TENKI_HARBOR_SNAPSHOT_ID"
-# Read before SNAPSHOT_ENV_VAR.
-LUXOR_SNAPSHOT_ENV_VAR = "LUXOR_HARBOR_SNAPSHOT_ID"
-# Same names the tenki SDK resolves credentials from, in the same order.
-_AUTH_ENV_VARS = ("LUXOR_AUTH_TOKEN", "LUXOR_API_KEY", "TENKI_AUTH_TOKEN", "TENKI_API_KEY")
+SNAPSHOT_ENV_VAR = "LUXOR_HARBOR_SNAPSHOT_ID"
+# The SDK resolves credentials from these first, in this order.
+_AUTH_ENV_VARS = ("LUXOR_AUTH_TOKEN", "LUXOR_API_KEY")
 # LUXOR_API_KEY may hold a Luxor Mining Pool key, so only these prefixes count.
 _LUXOR_API_KEY_PREFIXES = ("lx_", "tk_")
-HARBOR_DIR = "/home/tenki/.harbor"
-XFER_DIR = f"{HARBOR_DIR}/xfer"
-BUILD_DIR = f"{HARBOR_DIR}/build"
-COMPOSE_DIR = f"{HARBOR_DIR}/compose"
-COMPOSE_PROJECT_DIR = f"{HARBOR_DIR}/environment"
+# Under the VM user's home, the only place Luxor's file API reaches.
+HARBOR_DIR_NAME = ".harbor"
 COMPOSE_PROJECT_NAME = "harbor"
 MOUNTS_COMPOSE_NAME = "docker-compose-mounts.json"
 
-TENKI_MAX_CPUS = 16
-TENKI_MIN_MEMORY_MB = 512
-TENKI_MAX_MEMORY_MB = 65536
-TENKI_MIN_DISK_GB = 5
-TENKI_MAX_DISK_GB = 100
+VM_MAX_CPUS = 16
+VM_MIN_MEMORY_MB = 512
+VM_MAX_MEMORY_MB = 65536
+VM_MIN_DISK_GB = 5
+VM_MAX_DISK_GB = 100
 DEFAULT_CPUS = 2
 DEFAULT_MEMORY_MB = 4096
 # Docker keeps both the compressed and the extracted layers, so a large
@@ -163,8 +156,7 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
 
     - ``image`` / ``snapshot_id``: start the VM from a Luxor image or snapshot
       instead of the default base. ``luxor-harbor prepare`` builds a snapshot
-      with Docker installed; ``LUXOR_HARBOR_SNAPSHOT_ID`` (or
-      ``TENKI_HARBOR_SNAPSHOT_ID``) sets it by default.
+      with Docker installed; ``LUXOR_HARBOR_SNAPSHOT_ID`` sets it by default.
     - ``disk_size_gb``: VM disk; defaults to the task's storage plus room for
       image layers.
     - ``max_duration_sec``: hard lifetime of the VM, so a crashed Harbor run
@@ -187,15 +179,14 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         if image and snapshot_id:
             raise ValueError("Pass at most one of image and snapshot_id.")
         if not image and not snapshot_id:
-            snapshot_id = (
-                os.environ.get(LUXOR_SNAPSHOT_ENV_VAR) or os.environ.get(SNAPSHOT_ENV_VAR) or None
-            )
-        self._tenki_image = image
+            snapshot_id = os.environ.get(SNAPSHOT_ENV_VAR) or None
+        self._luxor_image = image
         self._snapshot_id = snapshot_id
         self._disk_size_gb_override = disk_size_gb
         self._max_duration_sec = int(max_duration_sec)
         self._base_url = base_url
         self._sandbox: AsyncSandbox | None = None
+        self._harbor_dir: str | None = None
         # Kept before super().__init__, which validates them against capabilities.
         self._requested_policies = [network_policy or NetworkPolicy(), *phase_network_policies]
         super().__init__(
@@ -209,7 +200,7 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
     @staticmethod
     @override
     def type() -> str:
-        return "tenki"
+        return "luxor"
 
     @property
     @override
@@ -248,9 +239,8 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
     def preflight(cls) -> None:
         if _env_credential() is None:
             raise SystemExit(
-                "Luxor requires LUXOR_API_KEY (or LUXOR_AUTH_TOKEN); "
-                "TENKI_API_KEY and TENKI_AUTH_TOKEN also work. "
-                "Create a key at https://tenki.cloud/docs/account/api-keys."
+                "Luxor requires LUXOR_API_KEY (or LUXOR_AUTH_TOKEN) holding a key that "
+                "starts with lx_ or tk_. Create one at https://luxor.ai/docs/account/api-keys."
             )
 
     @override
@@ -266,18 +256,18 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
 
     def _vm_cpus(self) -> int:
         cpus = math.ceil(self._effective_cpus or DEFAULT_CPUS)
-        if cpus > TENKI_MAX_CPUS:
-            raise ValueError(f"Task asks for {cpus} CPUs; Luxor VMs have at most {TENKI_MAX_CPUS}.")
+        if cpus > VM_MAX_CPUS:
+            raise ValueError(f"Task asks for {cpus} CPUs; Luxor VMs have at most {VM_MAX_CPUS}.")
         return max(cpus, 1)
 
     def _vm_memory_mb(self) -> int:
         memory_mb = self._effective_memory_mb or DEFAULT_MEMORY_MB
-        if memory_mb > TENKI_MAX_MEMORY_MB:
+        if memory_mb > VM_MAX_MEMORY_MB:
             raise ValueError(
                 f"Task asks for {memory_mb} MB of memory; "
-                f"Luxor VMs have at most {TENKI_MAX_MEMORY_MB} MB."
+                f"Luxor VMs have at most {VM_MAX_MEMORY_MB} MB."
             )
-        return max(memory_mb, TENKI_MIN_MEMORY_MB)
+        return max(memory_mb, VM_MIN_MEMORY_MB)
 
     def _vm_disk_gb(self) -> int:
         if self._disk_size_gb_override is not None:
@@ -286,20 +276,27 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             storage_mb = self._effective_storage_mb
             task_gb = math.ceil(storage_mb / 1024) if storage_mb else 0
             disk_gb = max(DEFAULT_DISK_GB, task_gb + IMAGE_DISK_HEADROOM_GB)
-        if disk_gb > TENKI_MAX_DISK_GB:
+        if disk_gb > VM_MAX_DISK_GB:
             raise ValueError(
-                f"Task needs a {disk_gb} GB disk; Luxor VMs have at most {TENKI_MAX_DISK_GB} GB."
+                f"Task needs a {disk_gb} GB disk; Luxor VMs have at most {VM_MAX_DISK_GB} GB."
             )
-        return max(disk_gb, TENKI_MIN_DISK_GB)
+        return max(disk_gb, VM_MIN_DISK_GB)
 
     # ── Lifecycle ────────────────────────────────────────────────────────
 
     @override
     async def start(self, force_build: bool) -> None:
         await self._create_sandbox()
-        await self._host_shell(
-            f"mkdir -p {XFER_DIR} {BUILD_DIR}", timeout_sec=30, privileged=False, check=True
+        result = await self._host_shell(
+            f'd="$HOME/{HARBOR_DIR_NAME}" && mkdir -p "$d/xfer" "$d/build" && printf %s "$d"',
+            timeout_sec=30,
+            privileged=False,
+            check=True,
         )
+        harbor_dir = (result.stdout or "").strip()
+        if not harbor_dir.startswith("/") or "\n" in harbor_dir:
+            raise RuntimeError(f"Luxor VM reported an invalid work directory: {result.stdout!r}")
+        self._harbor_dir = harbor_dir
         await self._host_shell(DOCKER_BOOTSTRAP, timeout_sec=BOOTSTRAP_TIMEOUT_SEC, check=True)
         if self._egress_sidecar:
             await self._prepare_egress_sidecar()
@@ -357,8 +354,8 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             "tags": ["harbor"],
             "wait": False,
         }
-        if self._tenki_image:
-            create_kwargs["image"] = self._tenki_image
+        if self._luxor_image:
+            create_kwargs["image"] = self._luxor_image
         if self._snapshot_id:
             create_kwargs["snapshot_id"] = self._snapshot_id
         if self._base_url:
@@ -388,14 +385,15 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
     async def _build_image(self) -> str:
         tag = _image_tag(self.environment_name)
         staged = await self._stage_dir_archive(self.environment_dir)
+        build_dir = shlex.quote(self._build_dir)
         await self._host_shell(
-            f"rm -rf {BUILD_DIR} && mkdir -p {BUILD_DIR} "
-            f"&& tar -xf {shlex.quote(staged)} -C {BUILD_DIR} && rm -f {shlex.quote(staged)}",
+            f"rm -rf {build_dir} && mkdir -p {build_dir} "
+            f"&& tar -xf {shlex.quote(staged)} -C {build_dir} && rm -f {shlex.quote(staged)}",
             timeout_sec=TRANSFER_TIMEOUT_SEC,
             check=True,
         )
         result = await self._host_exec(
-            ["docker", "build", "-t", tag, BUILD_DIR],
+            ["docker", "build", "-t", tag, self._build_dir],
             timeout_sec=round(self.task_env_config.build_timeout_sec),
         )
         if result.return_code != 0:
@@ -529,6 +527,27 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             raise RuntimeError("Luxor session not started. Call start() first.")
         return self._sandbox
 
+    def _vm_dir(self, name: str) -> str:
+        if self._harbor_dir is None:
+            raise RuntimeError("Luxor session not started. Call start() first.")
+        return f"{self._harbor_dir}/{name}"
+
+    @property
+    def _xfer_dir(self) -> str:
+        return self._vm_dir("xfer")
+
+    @property
+    def _build_dir(self) -> str:
+        return self._vm_dir("build")
+
+    @property
+    def _compose_dir(self) -> str:
+        return self._vm_dir("compose")
+
+    @property
+    def _compose_project_dir(self) -> str:
+        return self._vm_dir("environment")
+
     async def _host_exec(
         self,
         argv: list[str],
@@ -570,11 +589,11 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
 
     # ── File transfer ────────────────────────────────────────────────────
     #
-    # Luxor's file API only reaches /home/tenki, so every transfer is two hops:
-    # local <-> XFER_DIR on the VM (Luxor fs), then XFER_DIR <-> container (docker cp).
+    # Luxor's file API only reaches the VM user's home, so every transfer is two hops:
+    # local <-> _xfer_dir on the VM (Luxor fs), then _xfer_dir <-> container (docker cp).
 
     def _staging_path(self, suffix: str = "") -> str:
-        return f"{XFER_DIR}/{uuid4().hex}{suffix}"
+        return f"{self._xfer_dir}/{uuid4().hex}{suffix}"
 
     async def _stage_dir_archive(self, source_dir: Path | str) -> str:
         staged = self._staging_path(".tar")
@@ -665,7 +684,7 @@ class _LuxorCompose(DinDComposeOps):
     """Runs a Compose task stack with ``docker compose`` on the Luxor VM.
 
     Files follow Harbor's DinD layout: Harbor's compose templates and generated
-    overrides in COMPOSE_DIR, the task's environment/ in COMPOSE_PROJECT_DIR,
+    overrides in _compose_dir, the task's environment/ in _compose_project_dir,
     and log mounts bound at the same path on the VM as in ``main``.
     """
 
@@ -696,7 +715,7 @@ class _LuxorCompose(DinDComposeOps):
             "--project-name",
             COMPOSE_PROJECT_NAME,
             "--project-directory",
-            COMPOSE_PROJECT_DIR,
+            self._env._compose_project_dir,
             *self._compose_file_flags(),
             *subcommand,
         ]
@@ -773,18 +792,18 @@ class _LuxorCompose(DinDComposeOps):
     def _compose_file_flags(self) -> list[str]:
         template = COMPOSE_PREBUILT_PATH if self._use_prebuilt else COMPOSE_BUILD_PATH
         files = [
-            f"{COMPOSE_DIR}/{RESOURCES_COMPOSE_NAME}",
-            f"{COMPOSE_DIR}/{template.name}",
-            f"{COMPOSE_DIR}/{MOUNTS_COMPOSE_NAME}",
+            f"{self._env._compose_dir}/{RESOURCES_COMPOSE_NAME}",
+            f"{self._env._compose_dir}/{template.name}",
+            f"{self._env._compose_dir}/{MOUNTS_COMPOSE_NAME}",
         ]
         if (self._env.environment_dir / COMPOSE_FILE_NAME).exists():
-            files.append(f"{COMPOSE_PROJECT_DIR}/{COMPOSE_FILE_NAME}")
-        files += [f"{COMPOSE_DIR}/{name}" for name in self._extra_compose_names()]
-        files.append(f"{COMPOSE_DIR}/{ENV_COMPOSE_NAME}")
+            files.append(f"{self._env._compose_project_dir}/{COMPOSE_FILE_NAME}")
+        files += [f"{self._env._compose_dir}/{name}" for name in self._extra_compose_names()]
+        files.append(f"{self._env._compose_dir}/{ENV_COMPOSE_NAME}")
         if self._egress:
-            files.append(f"{COMPOSE_DIR}/{COMPOSE_EGRESS_CONTROL_PATH.name}")
+            files.append(f"{self._env._compose_dir}/{COMPOSE_EGRESS_CONTROL_PATH.name}")
             if self._egress_services:
-                files.append(f"{COMPOSE_DIR}/{egress.SERVICES_COMPOSE_NAME}")
+                files.append(f"{self._env._compose_dir}/{egress.SERVICES_COMPOSE_NAME}")
         return [arg for path in files for arg in ("-f", path)]
 
     def _volumes(self) -> list[ServiceVolumeConfig]:
@@ -797,7 +816,7 @@ class _LuxorCompose(DinDComposeOps):
         memory_mb = env._effective_memory_mb
         infra = ComposeInfraEnvVars(
             main_image_name=_image_tag(env.environment_name),
-            context_dir=COMPOSE_PROJECT_DIR,
+            context_dir=env._compose_project_dir,
             prebuilt_image_name=env.task_env_config.docker_image if self._use_prebuilt else None,
             cpus=env._effective_cpus,
             memory=f"{memory_mb}M" if memory_mb else None,
@@ -833,7 +852,7 @@ class _LuxorCompose(DinDComposeOps):
                     (root / egress.SERVICES_COMPOSE_NAME).write_text(
                         json.dumps(egress.services_override(self._egress_services), indent=2)
                     )
-            await self._stage_dir_to_host(root, COMPOSE_DIR)
+            await self._stage_dir_to_host(root, env._compose_dir)
 
     # ── Lifecycle ────────────────────────────────────────────────────────
 
@@ -850,7 +869,7 @@ class _LuxorCompose(DinDComposeOps):
         volumes = self._volumes()
         self._compose_env = self._compose_env_vars(volumes)
         await self._stage_compose_files(volumes)
-        await self._stage_dir_to_host(env.environment_dir, COMPOSE_PROJECT_DIR)
+        await self._stage_dir_to_host(env.environment_dir, env._compose_project_dir)
         if sources := [v["source"] for v in volumes if v.get("type") == "bind"]:
             quoted = " ".join(shlex.quote(source) for source in sources)
             await env._host_shell(
@@ -910,10 +929,6 @@ class _LuxorCompose(DinDComposeOps):
         )
         if result.return_code != 0:
             raise RuntimeError(f"Failed to apply network policy: {_tail(result)}")
-
-
-# The name this class was published under; existing commands and configs use it.
-TenkiEnvironment = LuxorEnvironment
 
 
 def _tail(result: ExecResult, limit: int = 2000) -> str:

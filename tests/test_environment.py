@@ -11,8 +11,15 @@ from harbor.models.task.config import EnvironmentConfig, NetworkMode, NetworkPol
 from harbor.models.trial.paths import TrialPaths
 
 import luxor_harbor
-import tenki_harbor.environment as tenki_env
-from tenki_harbor import LuxorEnvironment, TenkiEnvironment, egress
+import luxor_harbor.environment as luxor_env
+from luxor_harbor import LuxorEnvironment, egress
+
+VM_HOME = "/home/vmuser"
+HARBOR_DIR = f"{VM_HOME}/.harbor"
+XFER_DIR = f"{HARBOR_DIR}/xfer"
+BUILD_DIR = f"{HARBOR_DIR}/build"
+COMPOSE_DIR = f"{HARBOR_DIR}/compose"
+COMPOSE_PROJECT_DIR = f"{HARBOR_DIR}/environment"
 
 COMPOSE_YAML = """services:
   main:
@@ -71,6 +78,8 @@ class FakeSandbox:
         self.calls.append(
             {"argv": list(argv), "timeout": timeout, "privileged": privileged, "env": env}
         )
+        if not privileged and "$HOME" in argv[-1]:
+            return FakeResult(stdout_text=f"{VM_HOME}/.harbor")
         return self.result_for(list(argv))
 
     async def close_if_open(self):
@@ -81,11 +90,11 @@ class FakeSandbox:
 
 
 @pytest.fixture(autouse=True)
-def fake_tenki(monkeypatch):
+def fake_sandbox(monkeypatch):
     FakeSandbox.created = []
     FakeSandbox.create_kwargs = {}
     FakeSandbox.create_delay = 0
-    monkeypatch.setattr(tenki_env, "AsyncSandbox", FakeSandbox)
+    monkeypatch.setattr(luxor_env, "AsyncSandbox", FakeSandbox)
 
 
 def make_env(
@@ -99,7 +108,7 @@ def make_env(
     env_kwargs: dict | None = None,
     env_dir_name: str = "environment",
     **config,
-) -> TenkiEnvironment:
+) -> LuxorEnvironment:
     env_dir = tmp_path / env_dir_name
     env_dir.mkdir(parents=True)
     if dockerfile is not None:
@@ -109,7 +118,7 @@ def make_env(
         (env_dir / "docker-compose.yaml").write_text(text)
     trial_paths = TrialPaths(tmp_path / "trial")
     trial_paths.mkdir()
-    return TenkiEnvironment(
+    return LuxorEnvironment(
         environment_dir=env_dir,
         environment_name="My Task",
         session_id="my-task__abc123__env",
@@ -122,7 +131,7 @@ def make_env(
     )
 
 
-async def started(env: TenkiEnvironment, force_build: bool = False) -> FakeSandbox:
+async def started(env: LuxorEnvironment, force_build: bool = False) -> FakeSandbox:
     await env.start(force_build=force_build)
     return FakeSandbox.created[-1]
 
@@ -130,8 +139,8 @@ async def started(env: TenkiEnvironment, force_build: bool = False) -> FakeSandb
 def test_vm_resources_follow_task(tmp_path):
     env = make_env(tmp_path, cpus=3, memory_mb=256, storage_mb=30 * 1024)
     assert env._vm_cpus() == 3
-    assert env._vm_memory_mb() == tenki_env.TENKI_MIN_MEMORY_MB
-    assert env._vm_disk_gb() == 30 + tenki_env.IMAGE_DISK_HEADROOM_GB
+    assert env._vm_memory_mb() == luxor_env.VM_MIN_MEMORY_MB
+    assert env._vm_disk_gb() == 30 + luxor_env.IMAGE_DISK_HEADROOM_GB
 
 
 @pytest.mark.parametrize(("cpus", "cores"), [(0.5, 1), (2.5, 3)])
@@ -142,7 +151,7 @@ async def test_fractional_cpus_round_up_to_whole_cores(tmp_path, cpus, cores):
 
 
 def test_vm_disk_has_a_floor_and_can_be_overridden(tmp_path):
-    assert make_env(tmp_path / "a", storage_mb=1024)._vm_disk_gb() == tenki_env.DEFAULT_DISK_GB
+    assert make_env(tmp_path / "a", storage_mb=1024)._vm_disk_gb() == luxor_env.DEFAULT_DISK_GB
     env = make_env(tmp_path / "b", env_kwargs={"disk_size_gb": 50})
     assert env._vm_disk_gb() == 50
 
@@ -152,65 +161,67 @@ def test_oversized_task_is_rejected_rather_than_shrunk(tmp_path):
         make_env(tmp_path, cpus=32)._vm_cpus()
 
 
-def test_luxor_and_tenki_names_load_the_same_environment():
+def test_package_exports_the_environment():
     assert luxor_harbor.LuxorEnvironment is LuxorEnvironment
-    assert TenkiEnvironment is LuxorEnvironment
+    assert LuxorEnvironment.type() == "luxor"
 
 
 PREFLIGHT_ERROR = re.escape(
-    "Luxor requires LUXOR_API_KEY (or LUXOR_AUTH_TOKEN); "
-    "TENKI_API_KEY and TENKI_AUTH_TOKEN also work. "
-    "Create a key at https://tenki.cloud/docs/account/api-keys."
+    "Luxor requires LUXOR_API_KEY (or LUXOR_AUTH_TOKEN) holding a key that "
+    "starts with lx_ or tk_. Create one at https://luxor.ai/docs/account/api-keys."
 )
 
 
 def clear_auth_env(monkeypatch):
-    for name in tenki_env._AUTH_ENV_VARS:
+    for name in luxor_env._AUTH_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
 
 
 def test_preflight_requires_api_key(monkeypatch):
     clear_auth_env(monkeypatch)
     with pytest.raises(SystemExit, match=PREFLIGHT_ERROR):
-        TenkiEnvironment.preflight()
-    monkeypatch.setenv("TENKI_API_KEY", "tk_test")
-    TenkiEnvironment.preflight()
+        LuxorEnvironment.preflight()
+    monkeypatch.setenv("LUXOR_API_KEY", "lx_test")
+    LuxorEnvironment.preflight()
+
+
+def test_preflight_rejects_unprefixed_luxor_api_key(monkeypatch):
+    clear_auth_env(monkeypatch)
+    monkeypatch.setenv("LUXOR_API_KEY", "not-a-sandbox-key")
+    with pytest.raises(SystemExit, match=PREFLIGHT_ERROR):
+        LuxorEnvironment.preflight()
 
 
 @pytest.mark.parametrize("var", ["LUXOR_API_KEY", "LUXOR_AUTH_TOKEN"])
 def test_preflight_accepts_luxor_credentials(monkeypatch, var):
     clear_auth_env(monkeypatch)
     monkeypatch.setenv(var, "lx_test")
-    TenkiEnvironment.preflight()
+    LuxorEnvironment.preflight()
+
+
+@pytest.mark.parametrize("var", ["TENKI_API_KEY", "TENKI_AUTH_TOKEN"])
+def test_legacy_credential_variables_are_ignored(monkeypatch, var):
+    clear_auth_env(monkeypatch)
+    monkeypatch.setenv(var, "tk_legacy")
+    assert luxor_env._env_credential() is None
+    with pytest.raises(SystemExit, match=PREFLIGHT_ERROR):
+        LuxorEnvironment.preflight()
 
 
 def test_credential_precedence(monkeypatch):
     clear_auth_env(monkeypatch)
-    monkeypatch.setenv("TENKI_API_KEY", "tk_legacy_key")
-    assert tenki_env._env_credential() == "tk_legacy_key"
-    monkeypatch.setenv("TENKI_AUTH_TOKEN", "legacy-token")
-    assert tenki_env._env_credential() == "legacy-token"
     monkeypatch.setenv("LUXOR_API_KEY", "lx_key")
-    assert tenki_env._env_credential() == "lx_key"
+    assert luxor_env._env_credential() == "lx_key"
     monkeypatch.setenv("LUXOR_AUTH_TOKEN", "token")
-    assert tenki_env._env_credential() == "token"
+    assert luxor_env._env_credential() == "token"
 
 
 @pytest.mark.parametrize("value", ["lx_key", "tk_key", "  lx_key\n"])
 def test_luxor_api_key_with_known_prefix_is_used(monkeypatch, value):
     clear_auth_env(monkeypatch)
     monkeypatch.setenv("LUXOR_API_KEY", value)
-    monkeypatch.setenv("TENKI_API_KEY", "tk_legacy")
-    assert tenki_env._env_credential() == value.strip()
-    TenkiEnvironment.preflight()
-
-
-def test_unprefixed_luxor_api_key_falls_back_to_tenki(monkeypatch):
-    clear_auth_env(monkeypatch)
-    monkeypatch.setenv("LUXOR_API_KEY", "pool-key-123")
-    monkeypatch.setenv("TENKI_API_KEY", "tk_legacy")
-    assert tenki_env._env_credential() == "tk_legacy"
-    TenkiEnvironment.preflight()
+    assert luxor_env._env_credential() == value.strip()
+    LuxorEnvironment.preflight()
 
 
 @pytest.mark.parametrize("value", ["pool-key-123", "   "])
@@ -218,31 +229,29 @@ def test_unprefixed_luxor_api_key_alone_is_missing(monkeypatch, value):
     clear_auth_env(monkeypatch)
     monkeypatch.setenv("LUXOR_API_KEY", value)
     with pytest.raises(SystemExit, match=PREFLIGHT_ERROR):
-        TenkiEnvironment.preflight()
+        LuxorEnvironment.preflight()
 
 
-@pytest.mark.parametrize(
-    "var", ["LUXOR_AUTH_TOKEN", "LUXOR_API_KEY", "TENKI_AUTH_TOKEN", "TENKI_API_KEY"]
-)
+@pytest.mark.parametrize("var", ["LUXOR_AUTH_TOKEN", "LUXOR_API_KEY"])
 def test_whitespace_only_credential_is_missing(monkeypatch, var):
     clear_auth_env(monkeypatch)
     monkeypatch.setenv(var, "  \n")
-    assert tenki_env._env_credential() is None
+    assert luxor_env._env_credential() is None
     with pytest.raises(SystemExit, match=PREFLIGHT_ERROR):
-        TenkiEnvironment.preflight()
+        LuxorEnvironment.preflight()
 
 
 def test_whitespace_only_credential_falls_through(monkeypatch):
     clear_auth_env(monkeypatch)
     monkeypatch.setenv("LUXOR_AUTH_TOKEN", "   ")
-    monkeypatch.setenv("TENKI_API_KEY", " tk_legacy ")
-    assert tenki_env._env_credential() == "tk_legacy"
+    monkeypatch.setenv("LUXOR_API_KEY", " lx_key ")
+    assert luxor_env._env_credential() == "lx_key"
 
 
 def test_luxor_auth_token_is_not_prefix_checked(monkeypatch):
     clear_auth_env(monkeypatch)
     monkeypatch.setenv("LUXOR_AUTH_TOKEN", "eyJ.jwt")
-    assert tenki_env._env_credential() == "eyJ.jwt"
+    assert luxor_env._env_credential() == "eyJ.jwt"
 
 
 async def test_prebuilt_image_is_pulled_not_built(tmp_path):
@@ -265,7 +274,7 @@ async def test_dockerfile_task_is_built_in_the_vm(tmp_path):
     sandbox = await started(env)
 
     build = next(argv for argv in sandbox.argvs() if argv[:2] == ["docker", "build"])
-    assert build == ["docker", "build", "-t", "hb__my-task", tenki_env.BUILD_DIR]
+    assert build == ["docker", "build", "-t", "hb__my-task", BUILD_DIR]
     run = next(argv for argv in sandbox.argvs() if argv[:2] == ["docker", "run"])
     assert "hb__my-task" in run
 
@@ -320,7 +329,7 @@ async def test_exec_timeout_raises(tmp_path):
         await env.exec("sleep 100", timeout_sec=1)
 
 
-async def test_upload_file_stages_under_tenki_home(tmp_path):
+async def test_upload_file_stages_under_the_vm_users_home(tmp_path):
     env = make_env(tmp_path)
     sandbox = await started(env)
     local = tmp_path / "file.txt"
@@ -329,9 +338,28 @@ async def test_upload_file_stages_under_tenki_home(tmp_path):
     await env.upload_file(local, "/app/file.txt")
 
     _, staged = sandbox.fs.uploads[-1]
-    assert staged.startswith(tenki_env.XFER_DIR + "/")
+    assert staged.startswith(XFER_DIR + "/")
     script = sandbox.argvs()[-1][-1]
     assert f"docker cp {staged} main:/app/file.txt" in script
+
+
+async def test_work_dirs_live_under_the_home_the_vm_reports(tmp_path):
+    env = make_env(tmp_path)
+    sandbox = await started(env)
+    setup = sandbox.calls[0]
+    assert setup["privileged"] is False
+    assert 'mkdir -p "$d/xfer" "$d/build"' in setup["argv"][-1]
+    assert env._xfer_dir == XFER_DIR
+
+
+@pytest.mark.parametrize("stdout", ["", "  \n", "relative/.harbor", "/home/a/.harbor\n/x"])
+async def test_start_rejects_an_invalid_work_dir(tmp_path, monkeypatch, stdout):
+    async def reply(self, *argv, timeout, privileged, env=None):
+        return FakeResult(stdout_text=stdout)
+
+    monkeypatch.setattr(FakeSandbox, "exec", reply)
+    with pytest.raises(RuntimeError, match="invalid work directory"):
+        await started(make_env(tmp_path))
 
 
 async def test_stop_terminates_only_when_deleting(tmp_path):
@@ -356,15 +384,8 @@ async def test_cancelled_create_keeps_handle_for_cleanup(tmp_path):
     assert FakeSandbox.created[-1].closed
 
 
-async def test_luxor_snapshot_env_var_wins(tmp_path, monkeypatch):
-    monkeypatch.setenv(tenki_env.LUXOR_SNAPSHOT_ENV_VAR, "snap-lx")
-    monkeypatch.setenv(tenki_env.SNAPSHOT_ENV_VAR, "snap-tk")
-    await started(make_env(tmp_path))
-    assert FakeSandbox.create_kwargs["snapshot_id"] == "snap-lx"
-
-
 async def test_snapshot_comes_from_env_var(tmp_path, monkeypatch):
-    monkeypatch.setenv(tenki_env.SNAPSHOT_ENV_VAR, "snap-1")
+    monkeypatch.setenv(luxor_env.SNAPSHOT_ENV_VAR, "snap-1")
     await started(make_env(tmp_path / "a"))
     assert FakeSandbox.create_kwargs["snapshot_id"] == "snap-1"
 
@@ -405,11 +426,11 @@ def shell_scripts(sandbox: FakeSandbox) -> list[str]:
 
 
 def project_file(name: str) -> str:
-    return f"{tenki_env.COMPOSE_PROJECT_DIR}/{name}"
+    return f"{COMPOSE_PROJECT_DIR}/{name}"
 
 
 def harbor_file(name: str) -> str:
-    return f"{tenki_env.COMPOSE_DIR}/{name}"
+    return f"{COMPOSE_DIR}/{name}"
 
 
 def test_single_container_tasks_do_not_claim_compose(tmp_path):
@@ -440,29 +461,29 @@ async def test_compose_start_sequence(tmp_path):
     )
     sandbox = await started(env)
 
-    assert tenki_env.COMPOSE_BOOTSTRAP in shell_scripts(sandbox)
+    assert luxor_env.COMPOSE_BOOTSTRAP in shell_scripts(sandbox)
     assert [sub[0] for sub in compose_subcommands(sandbox)][:3] == ["build", "up", "exec"]
     assert compose_subcommands(sandbox)[1] == ["up", "--detach"]
     assert compose_subcommands(sandbox)[2] == ["exec", "-T", "main", "true"]
     assert not any(argv[:2] in (["docker", "build"], ["docker", "run"]) for argv in sandbox.argvs())
 
     scripts = shell_scripts(sandbox)
-    bootstrap = scripts.index(tenki_env.COMPOSE_BOOTSTRAP)
+    bootstrap = scripts.index(luxor_env.COMPOSE_BOOTSTRAP)
     staged = [
         i
         for i, script in enumerate(scripts)
         if script.startswith("mkdir -p ") and "tar -xf" in script
     ]
     assert len(staged) == 2 and all(i > bootstrap for i in staged)
-    assert f"-C {tenki_env.COMPOSE_DIR};" in scripts[staged[0]]
-    assert f"-C {tenki_env.COMPOSE_PROJECT_DIR};" in scripts[staged[1]]
+    assert f"-C {COMPOSE_DIR};" in scripts[staged[0]]
+    assert f"-C {COMPOSE_PROJECT_DIR};" in scripts[staged[1]]
     assert "mkdir -p /logs/agent /logs/verifier && chmod 777 /logs/agent /logs/verifier" in scripts
 
     build = compose_calls(sandbox)[0]
     assert build["argv"][2:6] == [
-        "--project-name", "harbor", "--project-directory", tenki_env.COMPOSE_PROJECT_DIR,
+        "--project-name", "harbor", "--project-directory", COMPOSE_PROJECT_DIR,
     ]  # fmt: skip
-    assert build["env"]["CONTEXT_DIR"] == tenki_env.COMPOSE_PROJECT_DIR
+    assert build["env"]["CONTEXT_DIR"] == COMPOSE_PROJECT_DIR
     assert build["env"]["MAIN_IMAGE_NAME"] == "hb__my-task"
     assert build["env"]["TASK_SECRET"] == "s3cret"
     assert build["env"]["HOST_VERIFIER_LOGS_PATH"] == "/logs/verifier"
@@ -471,7 +492,7 @@ async def test_compose_start_sequence(tmp_path):
 
 async def test_compose_stages_harbor_files(tmp_path, monkeypatch):
     packed: dict[str, dict[str, str]] = {}
-    real_stage = tenki_env.LuxorEnvironment._stage_dir_archive
+    real_stage = luxor_env.LuxorEnvironment._stage_dir_archive
 
     async def capture(self, source_dir):
         packed[str(source_dir)] = {
@@ -479,7 +500,7 @@ async def test_compose_stages_harbor_files(tmp_path, monkeypatch):
         }
         return await real_stage(self, source_dir)
 
-    monkeypatch.setattr(tenki_env.LuxorEnvironment, "_stage_dir_archive", capture)
+    monkeypatch.setattr(luxor_env.LuxorEnvironment, "_stage_dir_archive", capture)
     extra = tmp_path / "extra.yaml"
     extra.write_text("services: {}\n")
     env = make_env(
@@ -574,7 +595,7 @@ async def test_compose_build_failure_is_a_build_error(tmp_path, monkeypatch):
         return FakeResult()
 
     use_results(monkeypatch, result_for)
-    with pytest.raises(tenki_env.SandboxBuildFailedError, match="no such file"):
+    with pytest.raises(luxor_env.SandboxBuildFailedError, match="no such file"):
         await make_env(tmp_path, compose=True).start(force_build=False)
 
 
@@ -616,7 +637,7 @@ async def test_compose_upload_file_goes_through_the_vm(tmp_path):
     await env.upload_file(local, "/app/file.txt")
 
     _, staged = sandbox.fs.uploads[-1]
-    assert staged.startswith(tenki_env.XFER_DIR + "/")
+    assert staged.startswith(XFER_DIR + "/")
     move = sandbox.argvs()[0][-1]
     host_temp = move.split()[-1]
     assert move.startswith("mkdir -p /tmp && mv -f " + staged)
@@ -648,7 +669,7 @@ async def test_compose_log_downloads_read_the_vm_bind_mount(tmp_path):
     await env.download_file("/logs/verifier/reward.txt", tmp_path / "out" / "reward.txt")
 
     assert not compose_calls(sandbox)
-    assert sandbox.argvs()[0][-1].startswith("cp /logs/verifier/reward.txt " + tenki_env.XFER_DIR)
+    assert sandbox.argvs()[0][-1].startswith("cp /logs/verifier/reward.txt " + XFER_DIR)
     assert (tmp_path / "out" / "reward.txt").read_text() == "downloaded"
 
 
@@ -735,14 +756,14 @@ async def test_always_public_compose_runs_without_the_sidecar(tmp_path):
 
 
 def test_compose_bootstrap_installs_the_plugin():
-    assert "docker-compose-v2" in tenki_env.DOCKER_BOOTSTRAP
-    assert "docker compose version" in tenki_env.COMPOSE_BOOTSTRAP
-    assert "docker-compose-v2" in tenki_env.COMPOSE_BOOTSTRAP
+    assert "docker-compose-v2" in luxor_env.DOCKER_BOOTSTRAP
+    assert "docker compose version" in luxor_env.COMPOSE_BOOTSTRAP
+    assert "docker-compose-v2" in luxor_env.COMPOSE_BOOTSTRAP
 
 
 async def test_single_container_start_skips_compose_bootstrap(tmp_path):
     sandbox = await started(make_env(tmp_path))
-    assert tenki_env.COMPOSE_BOOTSTRAP not in shell_scripts(sandbox)
+    assert luxor_env.COMPOSE_BOOTSTRAP not in shell_scripts(sandbox)
 
 
 # ── Network allowlists ──────────────────────────────────────────────────
@@ -991,8 +1012,9 @@ def test_ensure_image_script_skips_the_build_when_the_image_exists():
     first_line = script.splitlines()[0]
     assert first_line == f"docker image inspect {egress.sidecar_image()} >/dev/null 2>&1 && exit 0"
     assert f"docker build -q -t {egress.sidecar_image()} " in script
-    # Root-owned files under /home/tenki would break trials started from a prepare snapshot.
-    assert "/home/tenki" not in script
+    # Root-owned files under the VM user's home would break trials started from a prepare snapshot.
+    assert "$HOME" not in script
+    assert luxor_env.HARBOR_DIR_NAME not in script
 
 
 # ── Compose tasks with an allowlist ─────────────────────────────────────
@@ -1016,7 +1038,7 @@ MIXED_NETWORKING_COMPOSE = """services:
 
 def capture_staged(monkeypatch) -> dict[str, dict[str, str]]:
     packed: dict[str, dict[str, str]] = {}
-    real_stage = tenki_env.LuxorEnvironment._stage_dir_archive
+    real_stage = luxor_env.LuxorEnvironment._stage_dir_archive
 
     async def capture(self, source_dir):
         packed[str(source_dir)] = {
@@ -1024,7 +1046,7 @@ def capture_staged(monkeypatch) -> dict[str, dict[str, str]]:
         }
         return await real_stage(self, source_dir)
 
-    monkeypatch.setattr(tenki_env.LuxorEnvironment, "_stage_dir_archive", capture)
+    monkeypatch.setattr(luxor_env.LuxorEnvironment, "_stage_dir_archive", capture)
     return packed
 
 
@@ -1084,7 +1106,7 @@ async def test_compose_allowlist_routes_services_without_own_networking(tmp_path
     harbor_files = staged_harbor_files(packed)
     assert "docker-compose-no-network.yaml" not in harbor_files
     assert harbor_files["docker-compose-egress-control.yaml"] == (
-        tenki_env.COMPOSE_EGRESS_CONTROL_PATH.read_text()
+        luxor_env.COMPOSE_EGRESS_CONTROL_PATH.read_text()
     )
     override = json.loads(harbor_files["docker-compose-egress-control-services.json"])
     routed = {
@@ -1170,7 +1192,7 @@ async def test_compose_allowlist_start_sequence(tmp_path):
     sandbox = await started(env)
 
     scripts = shell_scripts(sandbox)
-    assert scripts.index(egress.ensure_image_script()) < scripts.index(tenki_env.COMPOSE_BOOTSTRAP)
+    assert scripts.index(egress.ensure_image_script()) < scripts.index(luxor_env.COMPOSE_BOOTSTRAP)
     assert compose_subcommands(sandbox)[:3] == [
         ["build"],
         ["up", "--detach", "--wait"],
