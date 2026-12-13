@@ -28,13 +28,17 @@ def make_env(
     name: str,
     *,
     dockerfile: str | None = None,
+    compose: str | None = None,
     network_policy: NetworkPolicy | None = None,
+    phase_network_policies: list[NetworkPolicy] = (),
     **config,
 ) -> TenkiEnvironment:
     env_dir = tmp_path / "environment"
     env_dir.mkdir()
     if dockerfile:
         (env_dir / "Dockerfile").write_text(dockerfile)
+    if compose:
+        (env_dir / "docker-compose.yaml").write_text(compose)
     trial_paths = TrialPaths(tmp_path / "trial")
     trial_paths.mkdir()
     return TenkiEnvironment(
@@ -44,6 +48,7 @@ def make_env(
         trial_paths=trial_paths,
         task_env_config=EnvironmentConfig(cpus=1, memory_mb=2048, **config),
         network_policy=network_policy,
+        phase_network_policies=phase_network_policies,
         max_duration_sec=1800,
     )
 
@@ -126,3 +131,84 @@ async def test_network_policy_switches_at_runtime(tmp_path):
         assert (await env.exec(probe)).return_code != 0
     finally:
         await env.stop(delete=True)
+
+
+async def test_allowlist_is_enforced_and_switches_at_runtime(tmp_path):
+    allow = NetworkPolicy(network_mode=NetworkMode.ALLOWLIST, allowed_hosts=["example.com"])
+    public = NetworkPolicy(network_mode=NetworkMode.PUBLIC)
+    no_network = NetworkPolicy(network_mode=NetworkMode.NO_NETWORK)
+    env = make_env(
+        tmp_path,
+        "allowlist",
+        docker_image="python:3.12-slim",
+        network_policy=allow,
+        phase_network_policies=[public, no_network],
+        workdir="/app",
+    )
+
+    async def status(url: str) -> str:
+        result = await env.exec(
+            f"python3 -c \"import urllib.request as u; u.urlopen('{url}', timeout=5)\""
+        )
+        return "reachable" if result.return_code == 0 else "blocked"
+
+    await env.start(force_build=False)
+    session_id = env._sandbox.id
+    try:
+        assert await status("https://example.com") == "reachable"
+        assert await status("https://pypi.org") == "blocked"
+        assert (await env.exec("pwd")).stdout.strip() == "/app"
+        await env.set_network_policy(public)
+        assert await status("https://pypi.org") == "reachable"
+        await env.set_network_policy(no_network)
+        assert await status("https://example.com") == "blocked"
+        await env.set_network_policy(allow)
+        assert await status("https://example.com") == "reachable"
+        assert await status("https://pypi.org") == "blocked"
+    finally:
+        await env.stop(delete=True)
+    await assert_terminated(session_id)
+
+
+async def test_compose_policies_cover_services_without_own_networking(tmp_path):
+    allow = NetworkPolicy(network_mode=NetworkMode.ALLOWLIST, allowed_hosts=["example.com"])
+    public = NetworkPolicy(network_mode=NetworkMode.PUBLIC)
+    no_network = NetworkPolicy(network_mode=NetworkMode.NO_NETWORK)
+    helper = "    image: python:3.12-slim\n    command: [sleep, infinity]\n"
+    env = make_env(
+        tmp_path,
+        "compose-allowlist",
+        compose=f"services:\n  helper:\n{helper}  open:\n{helper}    networks: [default]\n",
+        docker_image="python:3.12-slim",
+        network_policy=allow,
+        phase_network_policies=[public, no_network, allow],
+    )
+    fetch = "python3 -c \"import urllib.request as u; u.urlopen('{}', timeout=5)\""
+
+    async def status(url: str, service: str = "main") -> str:
+        command = fetch.format(url)
+        if service == "main":
+            result = await env.exec(command)
+        else:
+            result = await env.service_exec(command, service=service, timeout_sec=30)
+        return "reachable" if result.return_code == 0 else "blocked"
+
+    await env.start(force_build=False)
+    session_id = env._sandbox.id
+    try:
+        assert await status("https://example.com") == "reachable"
+        assert await status("https://pypi.org") == "blocked"
+        assert await status("https://pypi.org", "helper") == "blocked"
+        assert await status("https://pypi.org", "open") == "reachable"
+        await env.set_network_policy(public)
+        assert await status("https://pypi.org") == "reachable"
+        assert await status("https://pypi.org", "helper") == "reachable"
+        await env.set_network_policy(no_network)
+        assert await status("https://example.com") == "blocked"
+        assert await status("https://example.com", "helper") == "blocked"
+        assert await status("https://example.com", "open") == "reachable"
+        await env.set_network_policy(allow)
+        assert await status("https://pypi.org", "helper") == "blocked"
+    finally:
+        await env.stop(delete=True)
+    await assert_terminated(session_id)
