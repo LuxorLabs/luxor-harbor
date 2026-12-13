@@ -300,6 +300,13 @@ async def test_exec_runs_in_the_container_as_root_on_the_vm(tmp_path):
     assert call["privileged"] is True
 
 
+async def test_missing_workdir_is_created_from_the_root(tmp_path):
+    env = make_env(tmp_path, workdir="/app")
+    sandbox = await started(env)
+    mkdir = next(argv for argv in sandbox.argvs() if "/app" in argv[-1] and "mkdir" in argv[-1])
+    assert mkdir[:4] == ["docker", "exec", "-w", "/"]
+
+
 async def test_exec_without_timeout_uses_session_budget(tmp_path):
     env = make_env(tmp_path, env_kwargs={"max_duration_sec": 900})
     sandbox = await started(env)

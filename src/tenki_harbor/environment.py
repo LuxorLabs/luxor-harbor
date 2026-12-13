@@ -297,7 +297,10 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             await self._run_container(image)
 
         if self.task_env_config.workdir:
-            await self.exec(self._ensure_dirs_command([self.task_env_config.workdir], chmod=False))
+            # cwd="/" because exec would otherwise chdir into the missing workdir.
+            await self.exec(
+                self._ensure_dirs_command([self.task_env_config.workdir], chmod=False), cwd="/"
+            )
         await self.ensure_dirs(self._mount_targets(writable_only=True))
         await self._upload_environment_dir_after_start()
 
