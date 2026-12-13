@@ -125,7 +125,7 @@ def ensure_image_script() -> str:
     The build context is a few KB, so it travels inline instead of through the
     file API.
     """
-    # Runs as root, also in `prepare`: keep it out of /home/tenki, which trials write to.
+    # Runs as root, also in `prepare`: keep it out of the VM user's home, which trials write to.
     image = shlex.quote(sidecar_image())
     return (
         f"docker image inspect {image} >/dev/null 2>&1 && exit 0\n"

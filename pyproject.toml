@@ -1,6 +1,6 @@
 [project]
 name = "luxor-harbor"
-version = "0.2.0"
+version = "0.3.0"
 description = "Run Harbor agent evaluations on Luxor Sandbox VMs"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -22,11 +22,11 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/tenki_harbor", "src/luxor_harbor"]
+packages = ["src/luxor_harbor"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
-markers = ["live: hits Luxor production; needs TENKI_API_KEY"]
+markers = ["live: hits Luxor production; needs LUXOR_API_KEY"]
 addopts = "-m 'not live'"
 
 [tool.ruff]
@@ -36,5 +36,4 @@ line-length = 100
 select = ["E", "F", "I", "UP", "B"]
 
 [project.scripts]
-luxor-harbor = "tenki_harbor.cli:main"
-tenki-harbor = "tenki_harbor.cli:main"
+luxor-harbor = "luxor_harbor.cli:main"

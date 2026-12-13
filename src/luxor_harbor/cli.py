@@ -5,10 +5,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 
-from tenki import AsyncClient, AsyncSandbox, SandboxError
+from luxor_ai import AsyncClient, AsyncSandbox, SandboxError
 
-from tenki_harbor import egress
-from tenki_harbor.environment import DOCKER_BOOTSTRAP, LUXOR_SNAPSHOT_ENV_VAR
+from luxor_harbor import egress
+from luxor_harbor.environment import DOCKER_BOOTSTRAP, SNAPSHOT_ENV_VAR
 
 HARBOR_TAG = "harbor"
 # Restores can grow a snapshot's CPU, memory and disk but not shrink them, so
@@ -84,7 +84,7 @@ async def _prepare(name: str) -> int:
     finally:
         await sandbox.close_if_open()
     print(f"Snapshot {snapshot.id} is ready. Use it with:\n")
-    print(f"  export {LUXOR_SNAPSHOT_ENV_VAR}={snapshot.id}")
+    print(f"  export {SNAPSHOT_ENV_VAR}={snapshot.id}")
     return 0
 
 

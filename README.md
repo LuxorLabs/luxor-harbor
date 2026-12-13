@@ -1,7 +1,7 @@
 # luxor-harbor
 
 Run [Harbor](https://github.com/harbor-framework/harbor) agent evaluations on
-[Luxor Sandbox](https://tenki.cloud/docs/sandbox) VMs.
+[Luxor Sandbox](https://luxor.ai/docs/sandbox) VMs.
 
 Harbor runs coding-agent harnesses (Codex, OpenCode, Claude Code, mini-swe-agent,
 Terminus, …) against graded benchmarks such as Terminal-Bench 2.0. This package
@@ -11,13 +11,23 @@ adds Luxor as a place to run those trials: every trial gets its own Luxor VM.
 
 ```bash
 git clone <this repo> && cd luxor-harbor && uv sync   # not on PyPI yet
-export LUXOR_API_KEY=lx_...   # or TENKI_API_KEY=tk_...
+export LUXOR_API_KEY=lx_...
 
 # Sanity check with the reference solution (no model needed)
 uv run harbor run -t hello-world/hello-world -e luxor_harbor:LuxorEnvironment --agent oracle
 ```
 
-The earlier names still work: `tenki_harbor:TenkiEnvironment` and the `tenki-harbor` command. Until 0.2.0 the package itself was named `tenki-harbor`; dependency lines that name it now need `luxor-harbor`.
+### Upgrading from 0.2
+
+0.3.0 removes the legacy names:
+
+| Removed                                   | Use instead                                           |
+| ----------------------------------------- | ----------------------------------------------------- |
+| `tenki_harbor:TenkiEnvironment`           | `luxor_harbor:LuxorEnvironment`                       |
+| the `tenki-harbor` command                | `luxor-harbor`                                        |
+| `TENKI_API_KEY`, `TENKI_AUTH_TOKEN`       | `LUXOR_API_KEY`, `LUXOR_AUTH_TOKEN` (`tk_` keys work) |
+| `TENKI_HARBOR_SNAPSHOT_ID`                | `LUXOR_HARBOR_SNAPSHOT_ID`                            |
+| the `tenki-harbor` package (before 0.2.0) | `luxor-harbor` in dependency lines                    |
 
 Run one model across several harnesses on Terminal-Bench 2.0:
 
@@ -88,16 +98,16 @@ the tasks themselves, not the environment:
 
 Pass with `--ek key=value` or under `environment.kwargs` in a job config.
 
-| Option                  | Default                                                                                |                                                                                    |
-| ----------------------- | -------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
-| `max_duration_sec`      | `7200`                                                                                 | Hard VM lifetime, so a crashed run can't leak a VM. Capped by the workspace limit. |
-| `disk_size_gb`          | task storage + 30 GB, min 50                                                           | VM disk, which also holds the image layers.                                        |
-| `image` / `snapshot_id` | `LUXOR_HARBOR_SNAPSHOT_ID`, else `TENKI_HARBOR_SNAPSHOT_ID`, else the Luxor base image | Start from a Luxor image or snapshot, e.g. one from `luxor-harbor prepare`.        |
-| `base_url`              | `LUXOR_API_ENDPOINT`, else `TENKI_API_ENDPOINT`, else `https://api.luxor.ai`           | Luxor API endpoint.                                                                |
+| Option                  | Default                                               |                                                                                    |
+| ----------------------- | ----------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| `max_duration_sec`      | `7200`                                                | Hard VM lifetime, so a crashed run can't leak a VM. Capped by the workspace limit. |
+| `disk_size_gb`          | task storage + 30 GB, min 50                          | VM disk, which also holds the image layers.                                        |
+| `image` / `snapshot_id` | `LUXOR_HARBOR_SNAPSHOT_ID`, else the Luxor base image | Start from a Luxor image or snapshot, e.g. one from `luxor-harbor prepare`.        |
+| `base_url`              | `LUXOR_API_ENDPOINT`, else `https://api.luxor.ai`     | Luxor API endpoint.                                                                |
 
-Credentials are read from `LUXOR_AUTH_TOKEN`, `LUXOR_API_KEY`, `TENKI_AUTH_TOKEN`
-and `TENKI_API_KEY`, in that order. `LUXOR_API_KEY` is only used when it starts
-with `lx_` or `tk_`; any other value is ignored.
+Credentials are read from `LUXOR_AUTH_TOKEN`, then `LUXOR_API_KEY`.
+`LUXOR_API_KEY` is only used when it starts with `lx_` or `tk_`; any other value
+is ignored.
 
 ## Supported today
 
@@ -172,6 +182,6 @@ uv run luxor-harbor cleanup    # terminate them
 ```bash
 uv sync
 uv run pytest                                 # unit tests, offline
-TENKI_API_KEY=tk_... uv run pytest -m live    # creates real Luxor VMs
+LUXOR_API_KEY=lx_... uv run pytest -m live    # creates real Luxor VMs
 uv run ruff check . && uv run ruff format .
 ```
