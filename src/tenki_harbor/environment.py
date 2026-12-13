@@ -165,8 +165,11 @@ class LuxorEnvironment(BaseEnvironment):
     @classmethod
     @override
     def resource_capabilities(cls) -> EnvironmentResourceCapabilities:
-        # The VM is sized to the task, so its size is a hard ceiling.
-        return EnvironmentResourceCapabilities(cpu_limit=True, memory_limit=True)
+        # The VM is sized to the task, so its size is a hard ceiling; fractional
+        # cpus round up to whole cores.
+        return EnvironmentResourceCapabilities(
+            cpu_limit=True, memory_limit=True, fractional_cpus=True
+        )
 
     @classmethod
     @override

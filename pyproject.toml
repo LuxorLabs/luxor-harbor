@@ -6,7 +6,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"
 dependencies = [
-    "harbor>=0.23.0,<0.24",
+    "harbor>=0.25.0,<0.26",
     "tenki[async]>=1.5.3,<2",
 ]
 
