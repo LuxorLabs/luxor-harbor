@@ -115,11 +115,7 @@ with `lx_` or `tk_`; any other value is ignored.
 
 A VM has whole cores, so fractional `cpus` round up: `cpus = 0.5` gets 1 core.
 
-In Compose tasks that never use an allowlist, `no-network` takes `main` off
-every network, so it cannot reach the other services either; they keep their
-own networks.
-
-## Network allowlists
+## Network allowlists and no-network
 
 When any phase of a trial uses `network_mode = "allowlist"`, the task runs
 behind Harbor's egress-control sidecar, the same one Harbor's local Docker
@@ -127,20 +123,28 @@ environment uses. The sidecar owns the network namespace of the task container
 and only lets TCP through to allowed hostnames (matched on TLS SNI or HTTP
 `Host`) and IP ranges; DNS and ICMP stay open. Every policy switch between the
 agent and verifier phases, `public` and `no-network` included, runs
-`network-policy` inside the sidecar. Tasks that only use `public` and
-`no-network` don't start the sidecar.
+`network-policy` inside the sidecar.
 
-In Compose tasks the sidecar is a Compose service. As in Harbor's Docker
-environment, `main` and every service that declares neither `network_mode` nor
-`networks` share its network namespace, so they reach each other on
-`localhost`; services that declare their own networking keep it and are not
-restricted.
+Single-container tasks that only use `public` and `no-network` don't start the
+sidecar: `no-network` takes the container off Docker's bridge, leaving only
+loopback.
+
+Compose tasks start the sidecar, as a Compose service, whenever any phase uses
+`no-network` or `allowlist`. As in Harbor's Docker environment, `main` and
+every service that declares neither `network_mode` nor `networks` share its
+network namespace, so the policy covers all of them, and they reach each other
+on `localhost`. Services that declare their own networking keep it and are not
+restricted. Under `no-network` the sidecar still answers DNS and lets ICMP
+through, as in Harbor's Docker environment. Compose tasks that are always
+`public` don't start the sidecar.
 
 The VM itself is not restricted, so `docker pull`, `docker build` and package
 installs during setup still work.
 
-The sidecar adds a few seconds to each trial that uses it, less when the
-snapshot from `luxor-harbor prepare` already has its image.
+The sidecar adds a few seconds to each trial that uses it: about 4–12 s to the
+start of a Compose task with a restricted policy, mostly building its image and
+waiting for it to be healthy. A snapshot from `luxor-harbor prepare` already has
+the image.
 
 ### Troubleshooting
 

@@ -48,9 +48,17 @@ SERVICES_COMPOSE_NAME = "docker-compose-egress-control-services.json"
 _IPV6_ENTRY_TYPES = (NetworkAllowlistEntryType.IPV6_ADDRESS, NetworkAllowlistEntryType.IPV6_CIDR)
 
 
-def requires_sidecar(policies: Iterable[NetworkPolicy]) -> bool:
-    """Only allowlists need the sidecar; public and no-network keep their non-sidecar paths."""
-    return any(policy.network_mode == NetworkMode.ALLOWLIST for policy in policies)
+def requires_sidecar(policies: Iterable[NetworkPolicy], *, compose: bool) -> bool:
+    """Whether any of *policies* needs the sidecar.
+
+    Compose stacks need it for any restricted policy, as in Harbor's Docker
+    environment, so services besides ``main`` are restricted too. A single
+    container only needs it for allowlists; no-network takes it off the bridge.
+    """
+    restricted = (
+        (NetworkMode.ALLOWLIST, NetworkMode.NO_NETWORK) if compose else (NetworkMode.ALLOWLIST,)
+    )
+    return any(policy.network_mode in restricted for policy in policies)
 
 
 def allowlist_capabilities(enabled: bool) -> dict[str, bool]:

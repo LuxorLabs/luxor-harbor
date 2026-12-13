@@ -496,7 +496,6 @@ async def test_compose_stages_harbor_files(tmp_path, monkeypatch):
     assert set(harbor_files) == {
         "docker-compose-build.yaml",
         "docker-compose-prebuilt.yaml",
-        "docker-compose-no-network.yaml",
         "docker-compose-extra-0.yaml",
         "docker-compose-resources.json",
         "docker-compose-mounts.json",
@@ -672,116 +671,64 @@ async def test_compose_stop_service(tmp_path):
     assert compose_subcommand(sandbox.argvs()[-1]) == ["stop", "main"]
 
 
-async def test_compose_static_no_network_uses_harbor_override(tmp_path):
+async def test_compose_no_network_runs_behind_the_egress_sidecar(tmp_path):
     no_network = NetworkPolicy(network_mode=NetworkMode.NO_NETWORK)
     env = make_env(
-        tmp_path,
-        compose=True,
-        network_policy=no_network,
-        phase_network_policies=[no_network, no_network],
+        tmp_path, compose=True, network_policy=no_network, phase_network_policies=[no_network]
     )
+    assert env.capabilities.network_allowlist
     sandbox = await started(env)
 
-    files = compose_files(compose_calls(sandbox)[0]["argv"])
-    assert files[-1] == harbor_file("docker-compose-no-network.yaml")
-    assert ["up", "--detach"] in compose_subcommands(sandbox)
-    assert not any(argv[:3] == ["docker", "network", "disconnect"] for argv in sandbox.argvs())
-    with pytest.raises(RuntimeError, match="cannot be made public"):
-        await env.set_network_policy(NetworkPolicy(network_mode=NetworkMode.PUBLIC))
+    build = compose_calls(sandbox)[0]
+    assert compose_files(build["argv"])[-2:] == [
+        harbor_file("docker-compose-egress-control.yaml"),
+        harbor_file("docker-compose-egress-control-services.json"),
+    ]
+    assert build["env"]["EGRESS_CONTROL_INITIAL_NETWORK_MODE"] == "no-network"
+    assert ["up", "--detach", "--wait"] in compose_subcommands(sandbox)
+    assert not any(argv[:2] == ["docker", "network"] for argv in sandbox.argvs())
+    assert not any(argv[:2] == ["docker", "run"] for argv in sandbox.argvs())
 
 
-class FakeDockerNetworks:
-    """Tracks which networks the fake main container is attached to."""
-
-    def __init__(self, reattach_on_start: bool = False):
-        self.attached = {"harbor_default": ["harbor-main-1", "main"]}
-        self.reattach_on_start = reattach_on_start
-
-    def __call__(self, argv):
-        if argv[:2] == ["docker", "compose"]:
-            sub = compose_subcommand(argv)
-            if sub[:1] == ["ps"]:
-                return FakeResult(stdout_text="c0ffee\n")
-            if sub[:3] == ["up", "--detach", "--no-recreate"] and self.reattach_on_start:
-                self.attached = {"harbor_default": ["main"]}
-        if argv[:2] == ["docker", "inspect"]:
-            networks = {name: {"Aliases": aliases} for name, aliases in self.attached.items()}
-            return FakeResult(stdout_text=json.dumps(networks or {"none": {"Aliases": None}}))
-        if argv[:3] == ["docker", "network", "disconnect"]:
-            self.attached.pop(argv[3])
-        if argv[:3] == ["docker", "network", "connect"]:
-            self.attached[argv[-2]] = [a.removeprefix("--alias=") for a in argv[3:-2]]
-        return FakeResult()
-
-
-async def test_compose_dynamic_no_network_detaches_main_before_it_starts(tmp_path, monkeypatch):
-    networks = FakeDockerNetworks()
-    use_results(monkeypatch, networks)
+async def test_compose_no_network_and_public_switch_through_the_sidecar(tmp_path):
     no_network = NetworkPolicy(network_mode=NetworkMode.NO_NETWORK)
     public = NetworkPolicy(network_mode=NetworkMode.PUBLIC)
     env = make_env(
-        tmp_path,
-        compose=True,
-        network_policy=no_network,
-        phase_network_policies=[public, no_network],
+        tmp_path, compose=True, network_policy=no_network, phase_network_policies=[public]
     )
     sandbox = await started(env)
 
-    files = compose_files(compose_calls(sandbox)[0]["argv"])
-    assert harbor_file("docker-compose-no-network.yaml") not in files
-    steps = [
-        argv[:3] if argv[:2] != ["docker", "compose"] else compose_subcommand(argv)
-        for argv in sandbox.argvs()
-        if argv[:2] in (["docker", "compose"], ["docker", "network"])
-    ]
-    assert steps[:5] == [
-        ["build"],
-        ["up", "--no-start"],
-        ["ps", "--all", "--quiet", "main"],
-        ["docker", "network", "disconnect"],
-        ["up", "--detach", "--no-recreate"],
-    ]
-    assert networks.attached == {}
-
     await env.set_network_policy(public)
-    assert sandbox.argvs()[-1] == [
-        "docker", "network", "connect", "--alias=harbor-main-1", "--alias=main",
-        "harbor_default", "c0ffee",
-    ]  # fmt: skip
-    assert networks.attached == {"harbor_default": ["harbor-main-1", "main"]}
-
     await env.set_network_policy(no_network)
-    assert sandbox.argvs()[-1] == ["docker", "network", "disconnect", "harbor_default", "c0ffee"]
-    assert networks.attached == {}
+    assert [compose_subcommand(argv) for argv in sandbox.argvs()[-2:]] == [
+        ["exec", "-T", "harbor-docker-egress-control-sidecar", "network-policy", "allow-all"],
+        ["exec", "-T", "harbor-docker-egress-control-sidecar", "network-policy", "deny-all"],
+    ]
 
 
-async def test_compose_public_start_can_switch_offline(tmp_path, monkeypatch):
-    networks = FakeDockerNetworks()
-    use_results(monkeypatch, networks)
+async def test_compose_public_start_with_an_offline_phase_probes_the_kernel(tmp_path):
     no_network = NetworkPolicy(network_mode=NetworkMode.NO_NETWORK)
     env = make_env(tmp_path, compose=True, phase_network_policies=[no_network])
     sandbox = await started(env)
+
+    argvs = sandbox.argvs()
+    up = next(argv for argv in argvs if compose_subcommand(argv)[:1] == ["up"])
+    assert argvs.index(egress.kernel_probe_argv()) < argvs.index(up)
+    assert compose_calls(sandbox)[0]["env"]["EGRESS_CONTROL_INITIAL_NETWORK_MODE"] == "public"
+
+
+async def test_always_public_compose_runs_without_the_sidecar(tmp_path):
+    env = make_env(tmp_path, compose=True)
+    assert not env.capabilities.network_allowlist
+    sandbox = await started(env)
+
+    assert egress.ensure_image_script() not in shell_scripts(sandbox)
     assert ["up", "--detach"] in compose_subcommands(sandbox)
-    assert networks.attached
-
-    await env.set_network_policy(no_network)
-    assert networks.attached == {}
-    assert sandbox.argvs()[-1][:3] == ["docker", "network", "disconnect"]
-
-
-async def test_compose_refuses_to_run_if_main_was_reattached(tmp_path, monkeypatch):
-    networks = FakeDockerNetworks(reattach_on_start=True)
-    use_results(monkeypatch, networks)
-    no_network = NetworkPolicy(network_mode=NetworkMode.NO_NETWORK)
-    public = NetworkPolicy(network_mode=NetworkMode.PUBLIC)
-    env = make_env(
-        tmp_path,
-        compose=True,
-        network_policy=no_network,
-        phase_network_policies=[public],
-    )
-    with pytest.raises(RuntimeError, match="cannot enforce no-network"):
-        await env.start(force_build=False)
+    assert not any("egress" in path for path in compose_files(compose_calls(sandbox)[0]["argv"]))
+    sandbox.calls.clear()
+    with pytest.raises(ValueError, match="without egress control"):
+        await env.set_network_policy(NetworkPolicy(network_mode=NetworkMode.NO_NETWORK))
+    assert sandbox.calls == []
 
 
 def test_compose_bootstrap_installs_the_plugin():
@@ -1090,11 +1037,6 @@ def test_compose_allowlist_is_accepted(tmp_path):
     assert not env.capabilities.network_allowlist_ipv6_addresses
 
 
-def test_compose_without_allowlist_does_not_claim_it(tmp_path):
-    env = make_env(tmp_path, compose=True, network_policy=NO_NETWORK)
-    assert not env.capabilities.network_allowlist
-
-
 async def test_compose_allowlist_file_order(tmp_path):
     extra = tmp_path / "extra.yaml"
     extra.write_text("services: {}\n")
@@ -1137,7 +1079,7 @@ async def test_compose_allowlist_routes_services_without_own_networking(tmp_path
     await started(env)
 
     harbor_files = staged_harbor_files(packed)
-    assert "docker-compose-no-network.yaml" in harbor_files
+    assert "docker-compose-no-network.yaml" not in harbor_files
     assert harbor_files["docker-compose-egress-control.yaml"] == (
         tenki_env.COMPOSE_EGRESS_CONTROL_PATH.read_text()
     )
@@ -1147,6 +1089,23 @@ async def test_compose_allowlist_routes_services_without_own_networking(tmp_path
         "depends_on": {SIDECAR: {"condition": "service_healthy"}},
     }
     assert override == {"services": {"main": routed, "api": routed, "extra_svc": routed}}
+
+
+@pytest.mark.parametrize(
+    ("mode", "compose", "expected"),
+    [
+        (NetworkMode.ALLOWLIST, False, True),
+        (NetworkMode.ALLOWLIST, True, True),
+        (NetworkMode.NO_NETWORK, False, False),
+        (NetworkMode.NO_NETWORK, True, True),
+        (NetworkMode.PUBLIC, True, False),
+    ],
+)
+def test_sidecar_is_required_like_harbor_docker_for_compose(mode, compose, expected):
+    policy = (
+        allowlist("x.org") if mode == NetworkMode.ALLOWLIST else NetworkPolicy(network_mode=mode)
+    )
+    assert egress.requires_sidecar([PUBLIC, policy], compose=compose) is expected
 
 
 def test_controlled_services_follow_harbor(tmp_path):

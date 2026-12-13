@@ -170,9 +170,10 @@ async def test_allowlist_is_enforced_and_switches_at_runtime(tmp_path):
     await assert_terminated(session_id)
 
 
-async def test_compose_allowlist_covers_services_without_own_networking(tmp_path):
+async def test_compose_policies_cover_services_without_own_networking(tmp_path):
     allow = NetworkPolicy(network_mode=NetworkMode.ALLOWLIST, allowed_hosts=["example.com"])
     public = NetworkPolicy(network_mode=NetworkMode.PUBLIC)
+    no_network = NetworkPolicy(network_mode=NetworkMode.NO_NETWORK)
     helper = "    image: python:3.12-slim\n    command: [sleep, infinity]\n"
     env = make_env(
         tmp_path,
@@ -180,7 +181,7 @@ async def test_compose_allowlist_covers_services_without_own_networking(tmp_path
         compose=f"services:\n  helper:\n{helper}  open:\n{helper}    networks: [default]\n",
         docker_image="python:3.12-slim",
         network_policy=allow,
-        phase_network_policies=[public, allow],
+        phase_network_policies=[public, no_network, allow],
     )
     fetch = "python3 -c \"import urllib.request as u; u.urlopen('{}', timeout=5)\""
 
@@ -202,6 +203,10 @@ async def test_compose_allowlist_covers_services_without_own_networking(tmp_path
         await env.set_network_policy(public)
         assert await status("https://pypi.org") == "reachable"
         assert await status("https://pypi.org", "helper") == "reachable"
+        await env.set_network_policy(no_network)
+        assert await status("https://example.com") == "blocked"
+        assert await status("https://example.com", "helper") == "blocked"
+        assert await status("https://example.com", "open") == "reachable"
         await env.set_network_policy(allow)
         assert await status("https://pypi.org", "helper") == "blocked"
     finally:

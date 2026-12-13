@@ -46,7 +46,6 @@ from harbor.environments.dind_compose import DinDComposeOps
 from harbor.environments.docker import (
     COMPOSE_BUILD_PATH,
     COMPOSE_EGRESS_CONTROL_PATH,
-    COMPOSE_NO_NETWORK_PATH,
     COMPOSE_PREBUILT_PATH,
     ENV_COMPOSE_NAME,
     RESOURCES_COMPOSE_NAME,
@@ -197,10 +196,8 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         self._max_duration_sec = int(max_duration_sec)
         self._base_url = base_url
         self._sandbox: AsyncSandbox | None = None
-        # Decided before super().__init__, which validates policies against capabilities.
-        self._egress_sidecar = egress.requires_sidecar(
-            [network_policy or NetworkPolicy(), *phase_network_policies]
-        )
+        # Kept before super().__init__, which validates them against capabilities.
+        self._requested_policies = [network_policy or NetworkPolicy(), *phase_network_policies]
         super().__init__(
             *args,
             network_policy=network_policy,
@@ -220,6 +217,10 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         return (self.environment_dir / COMPOSE_FILE_NAME).exists() or bool(
             self.extra_docker_compose_paths
         )
+
+    @property
+    def _egress_sidecar(self) -> bool:
+        return egress.requires_sidecar(self._requested_policies, compose=self._uses_compose)
 
     @property
     @override
@@ -418,9 +419,9 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
 
     # ── Egress control ───────────────────────────────────────────────────
     #
-    # Allowlists run Harbor's egress-control sidecar (see egress.py); task
-    # containers share its network namespace. Tasks that only use public and
-    # no-network skip it.
+    # Allowlists, and any restricted policy in a Compose task, run Harbor's
+    # egress-control sidecar (see egress.py); task containers share its network
+    # namespace.
 
     async def _prepare_egress_sidecar(self) -> None:
         result = await self._host_shell(
@@ -676,18 +677,10 @@ class _LuxorCompose(DinDComposeOps):
         self._env = env
         self._use_prebuilt = False
         self._compose_env: dict[str, str] = {}
-        self._main_container: str | None = None
-        self._detached_networks: dict[str, list[str]] = {}
-        # With an allowlist in any phase, the egress-control sidecar enforces
-        # every policy, replacing the no-network override and network detaching.
+        # Harbor passes every policy a trial will switch to, so a stack that is
+        # always public runs without the egress-control sidecar.
         self._egress = env._egress_sidecar
         self._egress_services: list[str] = []
-        # Harbor passes every policy a trial will switch to, so a stack that is
-        # never public can use Harbor's no-network override from creation on.
-        policies = [env.network_policy, *env._phase_network_policies]
-        self._static_no_network = not self._egress and all(
-            p.network_mode == NetworkMode.NO_NETWORK for p in policies
-        )
 
     # ── DinDComposeOps primitives ────────────────────────────────────────
 
@@ -790,8 +783,6 @@ class _LuxorCompose(DinDComposeOps):
             files.append(f"{COMPOSE_DIR}/{COMPOSE_EGRESS_CONTROL_PATH.name}")
             if self._egress_services:
                 files.append(f"{COMPOSE_DIR}/{egress.SERVICES_COMPOSE_NAME}")
-        elif self._static_no_network:
-            files.append(f"{COMPOSE_DIR}/{COMPOSE_NO_NETWORK_PATH.name}")
         return [arg for path in files for arg in ("-f", path)]
 
     def _volumes(self) -> list[ServiceVolumeConfig]:
@@ -819,7 +810,7 @@ class _LuxorCompose(DinDComposeOps):
         env = self._env
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for template in (COMPOSE_BUILD_PATH, COMPOSE_PREBUILT_PATH, COMPOSE_NO_NETWORK_PATH):
+            for template in (COMPOSE_BUILD_PATH, COMPOSE_PREBUILT_PATH):
                 shutil.copyfile(template, root / template.name)
             for source, name in zip(
                 env.extra_docker_compose_paths, self._extra_compose_names(), strict=True
@@ -871,19 +862,6 @@ class _LuxorCompose(DinDComposeOps):
 
         if self._egress:
             await self._up_behind_egress_sidecar(build_timeout)
-        elif (
-            env.network_policy.network_mode == NetworkMode.NO_NETWORK
-            and not self._static_no_network
-        ):
-            # A later phase needs the network, so main keeps its networks in the
-            # config; detach them before anything in main runs.
-            await self._compose_checked(["up", "--no-start"], build_timeout)
-            await self._detach_main()
-            await self._compose_checked(["up", "--detach", "--no-recreate"], build_timeout)
-            if await self._main_networks():
-                raise RuntimeError(
-                    "docker compose reattached main to a network; cannot enforce no-network"
-                )
         else:
             await self._compose_checked(["up", "--detach"], build_timeout)
         await self._wait_for_main()
@@ -924,70 +902,15 @@ class _LuxorCompose(DinDComposeOps):
     # ── Network policy ───────────────────────────────────────────────────
 
     async def apply_network_policy(self, network_policy: NetworkPolicy) -> None:
-        if self._egress:
-            result = await self._compose_exec(
-                ["exec", "-T", egress.SIDECAR_CONTAINER, *egress.policy_command(network_policy)],
-                timeout_sec=60,
+        if not self._egress:
+            raise ValueError(
+                "This Compose stack started without egress control, so it cannot switch to "
+                f"network_mode={network_policy.network_mode.value!r}."
             )
-            if result.return_code != 0:
-                raise RuntimeError(f"Failed to apply network policy: {_tail(result)}")
-            return
-        match network_policy.network_mode:
-            case NetworkMode.NO_NETWORK:
-                await self._detach_main()
-            case NetworkMode.PUBLIC:
-                await self._reattach_main()
-            case _:
-                raise ValueError(f"Luxor cannot enforce network_mode={network_policy.network_mode}")
-
-    async def _main_id(self) -> str:
-        if self._main_container is None:
-            result = await self._compose_exec(["ps", "--all", "--quiet", MAIN_SERVICE_NAME], 60)
-            container = (result.stdout or "").strip()
-            if result.return_code != 0 or not container:
-                raise RuntimeError(f"Cannot find the main service container: {_tail(result)}")
-            self._main_container = container
-        return self._main_container
-
-    async def _main_networks(self) -> dict[str, list[str]]:
-        """Networks main is attached to, with its aliases on each."""
-        result = await self._env._host_exec(
-            [
-                "docker",
-                "inspect",
-                "-f",
-                "{{json .NetworkSettings.Networks}}",
-                await self._main_id(),
-            ],
+        result = await self._compose_exec(
+            ["exec", "-T", egress.SIDECAR_CONTAINER, *egress.policy_command(network_policy)],
             timeout_sec=60,
         )
-        if result.return_code != 0:
-            raise RuntimeError(f"docker inspect main failed: {_tail(result)}")
-        networks = json.loads(result.stdout or "null") or {}
-        return {
-            name: list((endpoint or {}).get("Aliases") or [])
-            for name, endpoint in networks.items()
-            if name != "none"
-        }
-
-    async def _detach_main(self) -> None:
-        container = await self._main_id()
-        for name, aliases in (await self._main_networks()).items():
-            await self._docker_network(["disconnect", name, container])
-            self._detached_networks[name] = aliases
-
-    async def _reattach_main(self) -> None:
-        if self._static_no_network:
-            raise RuntimeError("main was started without a network and cannot be made public")
-        container = await self._main_id()
-        for name, aliases in list(self._detached_networks.items()):
-            await self._docker_network(
-                ["connect", *(f"--alias={alias}" for alias in aliases), name, container]
-            )
-            del self._detached_networks[name]
-
-    async def _docker_network(self, args: list[str]) -> None:
-        result = await self._env._host_exec(["docker", "network", *args], timeout_sec=60)
         if result.return_code != 0:
             raise RuntimeError(f"Failed to apply network policy: {_tail(result)}")
 
