@@ -85,7 +85,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     prepare = commands.add_parser(
-        "prepare", help="Build a Luxor snapshot with Docker installed, for faster trial startup."
+        "prepare",
+        help="Build a Luxor snapshot with Docker and Docker Compose installed, "
+        "for faster trial startup.",
     )
     prepare.add_argument("--name", default="harbor-docker-base")
     commands.add_parser("sessions", help="List active Luxor sessions started by Harbor.")
