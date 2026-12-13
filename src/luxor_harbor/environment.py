@@ -239,8 +239,8 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
     def preflight(cls) -> None:
         if _env_credential() is None:
             raise SystemExit(
-                "Luxor requires LUXOR_API_KEY (or LUXOR_AUTH_TOKEN). "
-                "Create a key at https://luxor.ai/docs/account/api-keys."
+                "Luxor requires LUXOR_API_KEY (or LUXOR_AUTH_TOKEN) holding a key that "
+                "starts with lx_ or tk_. Create one at https://luxor.ai/docs/account/api-keys."
             )
 
     @override
@@ -293,9 +293,10 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             privileged=False,
             check=True,
         )
-        if not result.stdout:
-            raise RuntimeError("Luxor VM did not report its user's home directory.")
-        self._harbor_dir = result.stdout.strip()
+        harbor_dir = (result.stdout or "").strip()
+        if not harbor_dir.startswith("/") or "\n" in harbor_dir:
+            raise RuntimeError(f"Luxor VM reported an invalid work directory: {result.stdout!r}")
+        self._harbor_dir = harbor_dir
         await self._host_shell(DOCKER_BOOTSTRAP, timeout_sec=BOOTSTRAP_TIMEOUT_SEC, check=True)
         if self._egress_sidecar:
             await self._prepare_egress_sidecar()

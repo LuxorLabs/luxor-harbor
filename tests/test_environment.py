@@ -167,8 +167,8 @@ def test_package_exports_the_environment():
 
 
 PREFLIGHT_ERROR = re.escape(
-    "Luxor requires LUXOR_API_KEY (or LUXOR_AUTH_TOKEN). "
-    "Create a key at https://luxor.ai/docs/account/api-keys."
+    "Luxor requires LUXOR_API_KEY (or LUXOR_AUTH_TOKEN) holding a key that "
+    "starts with lx_ or tk_. Create one at https://luxor.ai/docs/account/api-keys."
 )
 
 
@@ -183,6 +183,13 @@ def test_preflight_requires_api_key(monkeypatch):
         LuxorEnvironment.preflight()
     monkeypatch.setenv("LUXOR_API_KEY", "lx_test")
     LuxorEnvironment.preflight()
+
+
+def test_preflight_rejects_unprefixed_luxor_api_key(monkeypatch):
+    clear_auth_env(monkeypatch)
+    monkeypatch.setenv("LUXOR_API_KEY", "not-a-sandbox-key")
+    with pytest.raises(SystemExit, match=PREFLIGHT_ERROR):
+        LuxorEnvironment.preflight()
 
 
 @pytest.mark.parametrize("var", ["LUXOR_API_KEY", "LUXOR_AUTH_TOKEN"])
@@ -345,12 +352,13 @@ async def test_work_dirs_live_under_the_home_the_vm_reports(tmp_path):
     assert env._xfer_dir == XFER_DIR
 
 
-async def test_start_fails_when_the_vm_reports_no_home(tmp_path, monkeypatch):
-    async def silent(self, *argv, timeout, privileged, env=None):
-        return FakeResult()
+@pytest.mark.parametrize("stdout", ["", "  \n", "relative/.harbor", "/home/a/.harbor\n/x"])
+async def test_start_rejects_an_invalid_work_dir(tmp_path, monkeypatch, stdout):
+    async def reply(self, *argv, timeout, privileged, env=None):
+        return FakeResult(stdout_text=stdout)
 
-    monkeypatch.setattr(FakeSandbox, "exec", silent)
-    with pytest.raises(RuntimeError, match="home directory"):
+    monkeypatch.setattr(FakeSandbox, "exec", reply)
+    with pytest.raises(RuntimeError, match="invalid work directory"):
         await started(make_env(tmp_path))
 
 

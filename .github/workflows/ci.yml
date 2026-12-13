@@ -25,14 +25,14 @@ jobs:
     needs: test
     runs-on: ubuntu-latest
     env:
-      LUXOR_API_KEY: ${{ secrets.TENKI_API_KEY }}
-      LUXOR_HARBOR_SNAPSHOT_ID: ${{ vars.TENKI_HARBOR_SNAPSHOT_ID }}
+      LUXOR_API_KEY: ${{ secrets.LUXOR_API_KEY }}
+      LUXOR_HARBOR_SNAPSHOT_ID: ${{ vars.LUXOR_HARBOR_SNAPSHOT_ID }}
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
       - run: uv sync --locked
       - name: Require an API key
-        run: test -n "$LUXOR_API_KEY" || { echo "Set the TENKI_API_KEY repository secret."; exit 1; }
+        run: test -n "$LUXOR_API_KEY" || { echo "Set the LUXOR_API_KEY repository secret."; exit 1; }
       - run: uv run pytest -m live
       - name: Harbor smoke test
         run: uv run harbor run -t hello-world/hello-world -e luxor_harbor:LuxorEnvironment --agent oracle -o jobs
