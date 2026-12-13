@@ -136,7 +136,7 @@ network namespace, so the policy covers all of them, and they reach each other
 on `localhost`. Services that declare their own networking keep it and are not
 restricted. Under `no-network` the sidecar still answers DNS and lets ICMP
 through, as in Harbor's Docker environment. Compose tasks that are always
-`public` don't start the sidecar.
+`public` don't start the sidecar, and don't advertise runtime policy switches.
 
 The VM itself is not restricted, so `docker pull`, `docker build` and package
 installs during setup still work.

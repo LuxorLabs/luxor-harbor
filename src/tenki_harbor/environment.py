@@ -225,9 +225,11 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
     @property
     @override
     def capabilities(self) -> EnvironmentCapabilities:
+        # An always-public Compose stack starts without the sidecar, so it can't restrict later.
+        restrictable = self._egress_sidecar or not self._uses_compose
         return EnvironmentCapabilities(
-            disable_internet=True,
-            dynamic_network_policy=True,
+            disable_internet=restrictable,
+            dynamic_network_policy=restrictable,
             docker_compose=self._uses_compose,
             **egress.allowlist_capabilities(self._egress_sidecar),
         )
@@ -902,11 +904,6 @@ class _LuxorCompose(DinDComposeOps):
     # ── Network policy ───────────────────────────────────────────────────
 
     async def apply_network_policy(self, network_policy: NetworkPolicy) -> None:
-        if not self._egress:
-            raise ValueError(
-                "This Compose stack started without egress control, so it cannot switch to "
-                f"network_mode={network_policy.network_mode.value!r}."
-            )
         result = await self._compose_exec(
             ["exec", "-T", egress.SIDECAR_CONTAINER, *egress.policy_command(network_policy)],
             timeout_sec=60,

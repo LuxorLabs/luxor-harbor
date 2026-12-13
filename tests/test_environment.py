@@ -718,16 +718,19 @@ async def test_compose_public_start_with_an_offline_phase_probes_the_kernel(tmp_
 
 
 async def test_always_public_compose_runs_without_the_sidecar(tmp_path):
-    env = make_env(tmp_path, compose=True)
+    env = make_env(tmp_path, compose=True, phase_network_policies=[PUBLIC])
     assert not env.capabilities.network_allowlist
+    assert not env.capabilities.disable_internet
+    assert not env.capabilities.dynamic_network_policy
     sandbox = await started(env)
 
     assert egress.ensure_image_script() not in shell_scripts(sandbox)
     assert ["up", "--detach"] in compose_subcommands(sandbox)
     assert not any("egress" in path for path in compose_files(compose_calls(sandbox)[0]["argv"]))
     sandbox.calls.clear()
-    with pytest.raises(ValueError, match="without egress control"):
-        await env.set_network_policy(NetworkPolicy(network_mode=NetworkMode.NO_NETWORK))
+    await env.set_network_policy(PUBLIC)
+    with pytest.raises(ValueError, match="no-network' is not supported"):
+        await env.set_network_policy(NO_NETWORK)
     assert sandbox.calls == []
 
 
