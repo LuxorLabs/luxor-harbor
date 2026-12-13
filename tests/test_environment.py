@@ -92,7 +92,7 @@ def make_env(
     tmp_path: Path,
     *,
     dockerfile: str | None = "FROM ubuntu:24.04\n",
-    compose: bool = False,
+    compose: bool | str = False,
     network_policy: NetworkPolicy | None = None,
     phase_network_policies: list[NetworkPolicy] = (),
     persistent_env: dict[str, str] | None = None,
@@ -105,7 +105,8 @@ def make_env(
     if dockerfile is not None:
         (env_dir / "Dockerfile").write_text(dockerfile)
     if compose:
-        (env_dir / "docker-compose.yaml").write_text(COMPOSE_YAML)
+        text = compose if isinstance(compose, str) else COMPOSE_YAML
+        (env_dir / "docker-compose.yaml").write_text(text)
     trial_paths = TrialPaths(tmp_path / "trial")
     trial_paths.mkdir()
     return TenkiEnvironment(
@@ -428,18 +429,6 @@ def test_compose_task_is_accepted_without_dockerfile(tmp_path):
     env = make_env(tmp_path, dockerfile=None, compose=True)
     assert env.capabilities.docker_compose is True
     assert env._uses_compose
-
-
-def test_compose_allowlist_is_rejected(tmp_path):
-    policy = NetworkPolicy(network_mode=NetworkMode.ALLOWLIST, allowed_hosts=["pypi.org"])
-    with pytest.raises(ValueError, match="allowlist"):
-        make_env(tmp_path, compose=True, network_policy=policy)
-
-
-def test_compose_allowlist_phase_is_rejected(tmp_path):
-    policy = NetworkPolicy(network_mode=NetworkMode.ALLOWLIST, allowed_hosts=["pypi.org"])
-    with pytest.raises(ValueError, match="allowlist"):
-        make_env(tmp_path, compose=True, phase_network_policies=[policy])
 
 
 async def test_compose_start_sequence(tmp_path):
@@ -931,9 +920,10 @@ async def test_public_and_no_network_tasks_skip_the_sidecar(tmp_path):
 
 
 @pytest.mark.parametrize("host", ["2606:4700:4700::1111", "2606:4700::/32"])
-def test_ipv6_allowlist_entries_are_rejected_before_start(tmp_path, host):
+@pytest.mark.parametrize("compose", [False, True])
+def test_ipv6_allowlist_entries_are_rejected_before_start(tmp_path, host, compose):
     with pytest.raises(ValueError, match="IPv6"):
-        make_env(tmp_path, network_policy=allowlist("example.com", host))
+        make_env(tmp_path, compose=compose, network_policy=allowlist("example.com", host))
     assert not FakeSandbox.created
 
 
@@ -1053,3 +1043,233 @@ def test_ensure_image_script_skips_the_build_when_the_image_exists():
     assert f"docker build -q -t {egress.sidecar_image()} " in script
     # Root-owned files under /home/tenki would break trials started from a prepare snapshot.
     assert "/home/tenki" not in script
+
+
+# ── Compose tasks with an allowlist ─────────────────────────────────────
+
+SIDECAR = "harbor-docker-egress-control-sidecar"
+MIXED_NETWORKING_COMPOSE = """services:
+  main:
+    depends_on: [api]
+  api:
+    image: python:3.12-slim
+  db:
+    image: postgres:16
+    networks: [default]
+  tool:
+    image: busybox
+    network_mode: host
+  late:
+    image: busybox
+"""
+
+
+def capture_staged(monkeypatch) -> dict[str, dict[str, str]]:
+    packed: dict[str, dict[str, str]] = {}
+    real_stage = tenki_env.LuxorEnvironment._stage_dir_archive
+
+    async def capture(self, source_dir):
+        packed[str(source_dir)] = {
+            p.name: p.read_text() for p in Path(source_dir).iterdir() if p.is_file()
+        }
+        return await real_stage(self, source_dir)
+
+    monkeypatch.setattr(tenki_env.LuxorEnvironment, "_stage_dir_archive", capture)
+    return packed
+
+
+def staged_harbor_files(packed: dict[str, dict[str, str]]) -> dict[str, str]:
+    return next(files for files in packed.values() if "docker-compose-build.yaml" in files)
+
+
+def test_compose_allowlist_is_accepted(tmp_path):
+    env = make_env(tmp_path, compose=True, network_policy=allowlist("pypi.org"))
+    assert env.capabilities.docker_compose
+    assert env.capabilities.network_allowlist
+    assert env.capabilities.network_allowlist_wildcard_hostnames
+    assert not env.capabilities.network_allowlist_ipv6_addresses
+
+
+def test_compose_without_allowlist_does_not_claim_it(tmp_path):
+    env = make_env(tmp_path, compose=True, network_policy=NO_NETWORK)
+    assert not env.capabilities.network_allowlist
+
+
+async def test_compose_allowlist_file_order(tmp_path):
+    extra = tmp_path / "extra.yaml"
+    extra.write_text("services: {}\n")
+    env = make_env(
+        tmp_path / "t",
+        compose=True,
+        network_policy=NO_NETWORK,
+        phase_network_policies=[allowlist("pypi.org"), NO_NETWORK],
+        env_kwargs={"extra_docker_compose": [extra]},
+    )
+    sandbox = await started(env)
+
+    files = compose_files(compose_calls(sandbox)[0]["argv"])
+    assert files == [
+        harbor_file("docker-compose-resources.json"),
+        harbor_file("docker-compose-build.yaml"),
+        harbor_file("docker-compose-mounts.json"),
+        project_file("docker-compose.yaml"),
+        harbor_file("docker-compose-extra-0.yaml"),
+        harbor_file("docker-compose-environment.json"),
+        harbor_file("docker-compose-egress-control.yaml"),
+        harbor_file("docker-compose-egress-control-services.json"),
+    ]
+    # Every compose command, policy switches included, sees the same files.
+    await env.set_network_policy(allowlist("pypi.org"))
+    assert compose_files(sandbox.argvs()[-1]) == files
+
+
+async def test_compose_allowlist_routes_services_without_own_networking(tmp_path, monkeypatch):
+    packed = capture_staged(monkeypatch)
+    extra = tmp_path / "extra.yaml"
+    # A later file that gives a service its own networking takes it out of the sidecar.
+    extra.write_text("services:\n  late:\n    networks: [default]\n  extra_svc:\n    image: x\n")
+    env = make_env(
+        tmp_path / "t",
+        compose=MIXED_NETWORKING_COMPOSE,
+        network_policy=allowlist("pypi.org"),
+        env_kwargs={"extra_docker_compose": [extra]},
+    )
+    await started(env)
+
+    harbor_files = staged_harbor_files(packed)
+    assert "docker-compose-no-network.yaml" in harbor_files
+    assert harbor_files["docker-compose-egress-control.yaml"] == (
+        tenki_env.COMPOSE_EGRESS_CONTROL_PATH.read_text()
+    )
+    override = json.loads(harbor_files["docker-compose-egress-control-services.json"])
+    routed = {
+        "network_mode": f"service:{SIDECAR}",
+        "depends_on": {SIDECAR: {"condition": "service_healthy"}},
+    }
+    assert override == {"services": {"main": routed, "api": routed, "extra_svc": routed}}
+
+
+def test_controlled_services_follow_harbor(tmp_path):
+    assert egress.controlled_services([]) == ["main"]
+    own = tmp_path / "own.yaml"
+    own.write_text("services:\n  main:\n    network_mode: host\n  helper:\n    networks: [a]\n")
+    assert egress.controlled_services([own]) == []
+    odd = tmp_path / "odd.yaml"
+    odd.write_text(f"services:\n  {SIDECAR}:\n    image: x\n  helper: null\n")
+    assert egress.controlled_services([odd]) == ["helper", "main"]
+    empty = tmp_path / "empty.yaml"
+    empty.write_text("")
+    assert egress.controlled_services([empty]) == ["main"]
+
+
+async def test_compose_allowlist_without_routed_services_skips_the_override(tmp_path, monkeypatch):
+    packed = capture_staged(monkeypatch)
+    env = make_env(
+        tmp_path,
+        compose="services:\n  main:\n    networks: [default]\n",
+        network_policy=allowlist("pypi.org"),
+    )
+    sandbox = await started(env)
+
+    files = compose_files(compose_calls(sandbox)[0]["argv"])
+    assert files[-1] == harbor_file("docker-compose-egress-control.yaml")
+    assert "docker-compose-egress-control-services.json" not in staged_harbor_files(packed)
+
+
+async def test_compose_allowlist_env_vars(tmp_path):
+    env = make_env(
+        tmp_path,
+        compose=True,
+        network_policy=allowlist("PyPI.org", "*.github.com", "1.1.1.1"),
+        env={"EGRESS_CONTROL_INITIAL_NETWORK_MODE": "public"},
+    )
+    sandbox = await started(env)
+
+    build_env = compose_calls(sandbox)[0]["env"]
+    assert build_env["EGRESS_CONTROL_SIDECAR_IMAGE_NAME"] == egress.sidecar_image()
+    # Task env cannot loosen the sidecar's starting policy.
+    assert build_env["EGRESS_CONTROL_INITIAL_NETWORK_MODE"] == "allowlist"
+    assert build_env["EGRESS_CONTROL_INITIAL_ALLOWED_HOSTS"] == "pypi.org *.github.com 1.1.1.1"
+
+
+async def test_compose_without_allowlist_has_no_egress_env_vars(tmp_path):
+    sandbox = await started(make_env(tmp_path, compose=True))
+    build_env = compose_calls(sandbox)[0]["env"]
+    assert not [key for key in build_env if key.startswith("EGRESS_CONTROL_")]
+
+
+async def test_compose_allowlist_start_sequence(tmp_path):
+    env = make_env(
+        tmp_path,
+        compose=True,
+        network_policy=NO_NETWORK,
+        phase_network_policies=[allowlist("pypi.org"), PUBLIC],
+    )
+    sandbox = await started(env)
+
+    scripts = shell_scripts(sandbox)
+    assert scripts.index(egress.ensure_image_script()) < scripts.index(tenki_env.COMPOSE_BOOTSTRAP)
+    assert compose_subcommands(sandbox)[:3] == [
+        ["build"],
+        ["up", "--detach", "--wait"],
+        ["exec", "-T", "main", "true"],
+    ]
+    # Starts deny-all through the sidecar, which proves the kernel.
+    assert egress.kernel_probe_argv() not in sandbox.argvs()
+    assert not any(argv[:2] == ["docker", "network"] for argv in sandbox.argvs())
+    assert not any(argv[:2] == ["docker", "run"] for argv in sandbox.argvs())
+
+
+async def test_compose_allowlist_from_public_probes_the_kernel(tmp_path):
+    env = make_env(tmp_path, compose=True, phase_network_policies=[allowlist("pypi.org"), PUBLIC])
+    sandbox = await started(env)
+    argvs = sandbox.argvs()
+    up = next(argv for argv in argvs if compose_subcommand(argv)[:1] == ["up"])
+    assert argvs.index(egress.kernel_probe_argv()) < argvs.index(up)
+
+
+@pytest.mark.parametrize(
+    ("policy", "command"),
+    [
+        (PUBLIC, ["allow-all"]),
+        (NO_NETWORK, ["deny-all"]),
+        (allowlist("pypi.org", "*.github.com"), ["allow", "pypi.org", "*.github.com"]),
+    ],
+)
+async def test_compose_policy_switches_run_in_the_sidecar_service(tmp_path, policy, command):
+    env = make_env(tmp_path, compose=True, network_policy=allowlist("example.com"))
+    sandbox = await started(env)
+    sandbox.calls.clear()
+
+    await env.set_network_policy(policy)
+
+    (argv,) = sandbox.argvs()
+    assert compose_subcommand(argv) == ["exec", "-T", SIDECAR, "network-policy", *command]
+    assert env.network_policy == policy
+
+
+async def test_compose_failed_policy_switch_keeps_the_old_policy(tmp_path):
+    start_policy = allowlist("example.com")
+    env = make_env(tmp_path, compose=True, network_policy=start_policy)
+    sandbox = await started(env)
+    sandbox.result_for = lambda argv: FakeResult(exit_code=1, stderr_text="nft: boom")
+    with pytest.raises(RuntimeError, match="nft: boom"):
+        await env.set_network_policy(NO_NETWORK)
+    assert env.network_policy == start_policy
+
+
+async def test_compose_up_failure_reports_the_sidecar_logs(tmp_path, monkeypatch):
+    def result_for(argv):
+        if argv[:2] == ["docker", "compose"]:
+            sub = compose_subcommand(argv)
+            if sub[:1] == ["up"]:
+                return FakeResult(exit_code=1, stderr_text=f"container {SIDECAR} is unhealthy")
+            if sub[:1] == ["logs"]:
+                assert sub == ["logs", "--no-color", "--tail", "50", SIDECAR]
+                return FakeResult(stdout_text="Error: Could not process rule")
+        return FakeResult()
+
+    use_results(monkeypatch, result_for)
+    env = make_env(tmp_path, compose=True, network_policy=allowlist("x.org"))
+    with pytest.raises(RuntimeError, match="(?s)unhealthy.*Could not process rule"):
+        await env.start(force_build=False)

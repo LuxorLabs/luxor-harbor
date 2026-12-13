@@ -6,8 +6,9 @@ namespace: gost as a transparent proxy that matches SNI/Host and IPs against
 the allowlist, and nftables that redirects or rejects everything else. The task
 containers join that namespace and get no ``NET_ADMIN`` of their own.
 
-This module runs the same sidecar with plain ``docker`` commands in the Luxor
-VM. It only builds commands and scripts; the caller runs them on the VM.
+This module runs the same sidecar in the Luxor VM, with plain ``docker`` for
+single-container tasks and as a Compose service for Compose tasks. It only
+builds commands, scripts and Compose overrides; the caller runs them on the VM.
 """
 
 from __future__ import annotations
@@ -20,7 +21,10 @@ import tarfile
 from collections.abc import Iterable
 from functools import cache
 from pathlib import Path
+from typing import Any
 
+import yaml
+from harbor.constants import MAIN_SERVICE_NAME
 from harbor.environments.docker import EGRESS_CONTROL_SIDECAR_CONTEXT_PATH
 from harbor.models.task.config import (
     NetworkAllowlistEntryType,
@@ -30,6 +34,7 @@ from harbor.models.task.config import (
     normalize_allowed_hosts,
 )
 
+# Also the Compose service name, as in Harbor's docker-compose-egress-control.yaml.
 SIDECAR_CONTAINER = "harbor-docker-egress-control-sidecar"
 SIDECAR_IMAGE_REPO = "harbor-egress-control-sidecar"
 # Must match harbor's entrypoint.sh and docker-compose-egress-control.yaml.
@@ -38,6 +43,7 @@ SIDECAR_READY_FILE = "/tmp/harbor-docker-egress-control-sidecar.ready"
 SIDECAR_READY_TIMEOUT_SEC = 60
 SIDECAR_READY_POLL_SEC = 0.5
 SIDECAR_READY_CHECK_TIMEOUT_SEC = 10
+SERVICES_COMPOSE_NAME = "docker-compose-egress-control-services.json"
 
 _IPV6_ENTRY_TYPES = (NetworkAllowlistEntryType.IPV6_ADDRESS, NetworkAllowlistEntryType.IPV6_CIDR)
 
@@ -193,3 +199,45 @@ def policy_command(policy: NetworkPolicy) -> list[str]:
 
 def apply_policy_argv(policy: NetworkPolicy, *, name: str = SIDECAR_CONTAINER) -> list[str]:
     return ["docker", "exec", name, *policy_command(policy)]
+
+
+# ── Compose ─────────────────────────────────────────────────────────────
+
+
+def controlled_services(compose_paths: Iterable[Path]) -> list[str]:
+    """Services to route through the sidecar, chosen as Harbor's Docker environment does.
+
+    That is ``main`` and every service in the task's Compose files that
+    declares neither ``network_mode`` nor ``networks``; services with their own
+    networking keep it.
+    """
+    explicit: dict[str, bool] = {}
+    for path in compose_paths:
+        document = yaml.safe_load(Path(path).read_text())
+        services = document.get("services") if isinstance(document, dict) else None
+        if not isinstance(services, dict):
+            continue
+        for name, config in services.items():
+            if not isinstance(name, str):
+                continue
+            declares = isinstance(config, dict) and (
+                "network_mode" in config or "networks" in config
+            )
+            explicit[name] = explicit.get(name, False) or declares
+    explicit.setdefault(MAIN_SERVICE_NAME, False)
+    return [
+        name for name, declares in explicit.items() if not declares and name != SIDECAR_CONTAINER
+    ]
+
+
+def services_override(services: Iterable[str]) -> dict[str, Any]:
+    """Compose override that puts *services* in the sidecar's namespace once it is ready."""
+    return {
+        "services": {
+            name: {
+                "network_mode": f"service:{SIDECAR_CONTAINER}",
+                "depends_on": {SIDECAR_CONTAINER: {"condition": "service_healthy"}},
+            }
+            for name in services
+        }
+    }

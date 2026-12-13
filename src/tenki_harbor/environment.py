@@ -45,6 +45,7 @@ from harbor.environments.definition import (
 from harbor.environments.dind_compose import DinDComposeOps
 from harbor.environments.docker import (
     COMPOSE_BUILD_PATH,
+    COMPOSE_EGRESS_CONTROL_PATH,
     COMPOSE_NO_NETWORK_PATH,
     COMPOSE_PREBUILT_PATH,
     ENV_COMPOSE_NAME,
@@ -227,8 +228,7 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             disable_internet=True,
             dynamic_network_policy=True,
             docker_compose=self._uses_compose,
-            # Compose tasks don't run the sidecar yet.
-            **egress.allowlist_capabilities(self._egress_sidecar and not self._uses_compose),
+            **egress.allowlist_capabilities(self._egress_sidecar),
         )
 
     @classmethod
@@ -678,10 +678,16 @@ class _LuxorCompose(DinDComposeOps):
         self._compose_env: dict[str, str] = {}
         self._main_container: str | None = None
         self._detached_networks: dict[str, list[str]] = {}
+        # With an allowlist in any phase, the egress-control sidecar enforces
+        # every policy, replacing the no-network override and network detaching.
+        self._egress = env._egress_sidecar
+        self._egress_services: list[str] = []
         # Harbor passes every policy a trial will switch to, so a stack that is
         # never public can use Harbor's no-network override from creation on.
         policies = [env.network_policy, *env._phase_network_policies]
-        self._static_no_network = all(p.network_mode == NetworkMode.NO_NETWORK for p in policies)
+        self._static_no_network = not self._egress and all(
+            p.network_mode == NetworkMode.NO_NETWORK for p in policies
+        )
 
     # ── DinDComposeOps primitives ────────────────────────────────────────
 
@@ -765,6 +771,10 @@ class _LuxorCompose(DinDComposeOps):
             for index, _ in enumerate(self._env.extra_docker_compose_paths)
         ]
 
+    def _user_compose_paths(self) -> list[Path]:
+        paths = [self._env.environment_dir / COMPOSE_FILE_NAME]
+        return [p for p in paths if p.exists()] + list(self._env.extra_docker_compose_paths)
+
     def _compose_file_flags(self) -> list[str]:
         template = COMPOSE_PREBUILT_PATH if self._use_prebuilt else COMPOSE_BUILD_PATH
         files = [
@@ -776,7 +786,11 @@ class _LuxorCompose(DinDComposeOps):
             files.append(f"{COMPOSE_PROJECT_DIR}/{COMPOSE_FILE_NAME}")
         files += [f"{COMPOSE_DIR}/{name}" for name in self._extra_compose_names()]
         files.append(f"{COMPOSE_DIR}/{ENV_COMPOSE_NAME}")
-        if self._static_no_network:
+        if self._egress:
+            files.append(f"{COMPOSE_DIR}/{COMPOSE_EGRESS_CONTROL_PATH.name}")
+            if self._egress_services:
+                files.append(f"{COMPOSE_DIR}/{egress.SERVICES_COMPOSE_NAME}")
+        elif self._static_no_network:
             files.append(f"{COMPOSE_DIR}/{COMPOSE_NO_NETWORK_PATH.name}")
         return [arg for path in files for arg in ("-f", path)]
 
@@ -795,6 +809,9 @@ class _LuxorCompose(DinDComposeOps):
             cpus=env._effective_cpus,
             memory=f"{memory_mb}M" if memory_mb else None,
         ).to_env_dict()
+        if self._egress:
+            infra["EGRESS_CONTROL_SIDECAR_IMAGE_NAME"] = egress.sidecar_image()
+            infra.update(egress.initial_env(env.network_policy))
         infra.update(legacy_log_mount_env_vars(volumes, host_value="target"))
         return merge_compose_env(user_env=env._startup_env(), infra_env=infra, logger=env.logger)
 
@@ -815,6 +832,14 @@ class _LuxorCompose(DinDComposeOps):
             )
             write_mounts_compose_file(root / MOUNTS_COMPOSE_NAME, volumes)
             write_env_compose_file(root / ENV_COMPOSE_NAME, env._startup_env())
+            if self._egress:
+                shutil.copyfile(
+                    COMPOSE_EGRESS_CONTROL_PATH, root / COMPOSE_EGRESS_CONTROL_PATH.name
+                )
+                if self._egress_services:
+                    (root / egress.SERVICES_COMPOSE_NAME).write_text(
+                        json.dumps(egress.services_override(self._egress_services), indent=2)
+                    )
             await self._stage_dir_to_host(root, COMPOSE_DIR)
 
     # ── Lifecycle ────────────────────────────────────────────────────────
@@ -827,6 +852,8 @@ class _LuxorCompose(DinDComposeOps):
             docker_image=env.task_env_config.docker_image,
             force_build=force_build,
         )
+        if self._egress:
+            self._egress_services = egress.controlled_services(self._user_compose_paths())
         volumes = self._volumes()
         self._compose_env = self._compose_env_vars(volumes)
         await self._stage_compose_files(volumes)
@@ -842,7 +869,9 @@ class _LuxorCompose(DinDComposeOps):
         if result.return_code != 0:
             raise SandboxBuildFailedError(f"docker compose build failed: {_tail(result)}")
 
-        if (
+        if self._egress:
+            await self._up_behind_egress_sidecar(build_timeout)
+        elif (
             env.network_policy.network_mode == NetworkMode.NO_NETWORK
             and not self._static_no_network
         ):
@@ -858,6 +887,21 @@ class _LuxorCompose(DinDComposeOps):
         else:
             await self._compose_checked(["up", "--detach"], build_timeout)
         await self._wait_for_main()
+
+    async def _up_behind_egress_sidecar(self, timeout_sec: int) -> None:
+        # Controlled services depend on the sidecar being healthy, which it only
+        # is once its initial policy is in place; --wait also covers the sidecar
+        # when no service depends on it.
+        result = await self._compose_exec(["up", "--detach", "--wait"], timeout_sec=timeout_sec)
+        if result.return_code == 0:
+            return
+        logs = await self._compose_exec(
+            ["logs", "--no-color", "--tail", "50", egress.SIDECAR_CONTAINER], timeout_sec=60
+        )
+        raise RuntimeError(
+            f"docker compose up failed: {_tail(result)}\n"
+            f"egress-control sidecar logs:\n{_tail(logs)}"
+        )
 
     async def _compose_checked(self, subcommand: list[str], timeout_sec: int) -> None:
         result = await self._compose_exec(subcommand, timeout_sec=timeout_sec)
@@ -880,6 +924,14 @@ class _LuxorCompose(DinDComposeOps):
     # ── Network policy ───────────────────────────────────────────────────
 
     async def apply_network_policy(self, network_policy: NetworkPolicy) -> None:
+        if self._egress:
+            result = await self._compose_exec(
+                ["exec", "-T", egress.SIDECAR_CONTAINER, *egress.policy_command(network_policy)],
+                timeout_sec=60,
+            )
+            if result.return_code != 0:
+                raise RuntimeError(f"Failed to apply network policy: {_tail(result)}")
+            return
         match network_policy.network_mode:
             case NetworkMode.NO_NETWORK:
                 await self._detach_main()

@@ -107,7 +107,7 @@ with `lx_` or `tk_`; any other value is ignored.
 | Dockerfile tasks (built in the VM)                                | Yes                                   |
 | `network_mode = "no-network"`, including switching between phases | Yes                                   |
 | `docker-compose.yaml` tasks and `--extra-docker-compose`          | Yes                                   |
-| `network_mode = "allowlist"`, including switching between phases  | Yes; not yet in Compose tasks         |
+| `network_mode = "allowlist"`, including switching between phases  | Yes, also in Compose tasks            |
 | Hostnames, `*.` wildcards, IPv4 addresses and CIDRs in allowlists | Yes                                   |
 | IPv6 addresses and CIDRs in `allowed_hosts`                       | No; rejected before the VM starts     |
 | GPUs, Windows                                                     | No                                    |
@@ -115,8 +115,9 @@ with `lx_` or `tk_`; any other value is ignored.
 
 A VM has whole cores, so fractional `cpus` round up: `cpus = 0.5` gets 1 core.
 
-In Compose tasks, `no-network` takes `main` off every network, so it cannot
-reach the sidecars either; the sidecars keep their own networks.
+In Compose tasks that never use an allowlist, `no-network` takes `main` off
+every network, so it cannot reach the other services either; they keep their
+own networks.
 
 ## Network allowlists
 
@@ -128,6 +129,12 @@ and only lets TCP through to allowed hostnames (matched on TLS SNI or HTTP
 agent and verifier phases, `public` and `no-network` included, runs
 `network-policy` inside the sidecar. Tasks that only use `public` and
 `no-network` don't start the sidecar.
+
+In Compose tasks the sidecar is a Compose service. As in Harbor's Docker
+environment, `main` and every service that declares neither `network_mode` nor
+`networks` share its network namespace, so they reach each other on
+`localhost`; services that declare their own networking keep it and are not
+restricted.
 
 The VM itself is not restricted, so `docker pull`, `docker build` and package
 installs during setup still work.
