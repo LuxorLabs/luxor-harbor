@@ -49,17 +49,26 @@ Docker inside the VM:
    `docker exec` / `docker cp`.
 5. Terminate the session when the trial ends.
 
+Tasks that ship `environment/docker-compose.yaml` (or runs that pass
+`--extra-docker-compose`) start the whole stack with `docker compose` in the VM
+instead. Harbor's commands and file transfers go to the `main` service; sidecar
+artifacts and verifier collect hooks reach the other services.
+
 Sessions are tagged `harbor` and carry the Harbor session id in their metadata.
 
 ## Faster startup
 
-Bake Docker into a Luxor snapshot once per workspace, and every trial skips the
-Docker install (median setup on Terminal-Bench drops from 28 s to 19 s):
+Bake Docker and Docker Compose into a Luxor snapshot once per workspace, and
+every trial skips the Docker install (median setup on Terminal-Bench drops from
+28 s to 19 s):
 
 ```bash
 uv run luxor-harbor prepare
 export LUXOR_HARBOR_SNAPSHOT_ID=<printed snapshot id>
 ```
+
+Snapshots prepared before Compose support lack the Compose plugin; Compose
+trials install it on start. Run `prepare` again to skip that step.
 
 ## Terminal-Bench 2.0 results
 
@@ -96,10 +105,13 @@ with `lx_` or `tk_`; any other value is ignored.
 | Prebuilt `docker_image` tasks (all of Terminal-Bench 2.0)         | Yes                                   |
 | Dockerfile tasks (built in the VM)                                | Yes                                   |
 | `network_mode = "no-network"`, including switching between phases | Yes                                   |
-| `docker-compose.yaml` tasks                                       | Not yet; rejected with a clear error  |
+| `docker-compose.yaml` tasks and `--extra-docker-compose`          | Yes                                   |
 | Network allowlists                                                | Not yet; rejected                     |
 | GPUs, Windows                                                     | No                                    |
 | Up to 16 vCPU, 64 GB memory, 100 GB disk per trial                | Larger tasks are rejected, not shrunk |
+
+In Compose tasks, `no-network` takes `main` off every network, so it cannot
+reach the sidecars either; the sidecars keep their own networks.
 
 ## Cleanup
 

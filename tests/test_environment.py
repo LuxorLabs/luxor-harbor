@@ -1,15 +1,24 @@
 import asyncio
+import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from harbor.environments.base import ServiceOperationsUnsupportedError
 from harbor.models.task.config import EnvironmentConfig, NetworkMode, NetworkPolicy
 from harbor.models.trial.paths import TrialPaths
 
 import luxor_harbor
 import tenki_harbor.environment as tenki_env
 from tenki_harbor import LuxorEnvironment, TenkiEnvironment
+
+COMPOSE_YAML = """services:
+  main:
+    depends_on: [api]
+  api:
+    image: python:3.12-slim
+"""
 
 
 @dataclass
@@ -35,13 +44,15 @@ class FakeSandbox:
     created: list["FakeSandbox"] = []
     create_kwargs: dict = {}
     create_delay: float = 0
+    # Optional argv -> FakeResult handler for sandboxes created afterwards.
+    results = None
 
     def __init__(self):
         self.id = "sess-1"
         self.calls: list[dict] = []
         self.fs = FakeFs()
         self.closed = False
-        self.result_for = lambda argv: FakeResult()
+        self.result_for = FakeSandbox.results or (lambda argv: FakeResult())
 
     @classmethod
     async def create(cls, **kwargs):
@@ -55,8 +66,10 @@ class FakeSandbox:
     async def wait_ready(self, timeout):
         pass
 
-    async def exec(self, *argv, timeout, privileged):
-        self.calls.append({"argv": list(argv), "timeout": timeout, "privileged": privileged})
+    async def exec(self, *argv, timeout, privileged, env=None):
+        self.calls.append(
+            {"argv": list(argv), "timeout": timeout, "privileged": privileged, "env": env}
+        )
         return self.result_for(list(argv))
 
     async def close_if_open(self):
@@ -82,14 +95,15 @@ def make_env(
     network_policy: NetworkPolicy | None = None,
     persistent_env: dict[str, str] | None = None,
     env_kwargs: dict | None = None,
+    env_dir_name: str = "environment",
     **config,
 ) -> TenkiEnvironment:
-    env_dir = tmp_path / "environment"
+    env_dir = tmp_path / env_dir_name
     env_dir.mkdir(parents=True)
     if dockerfile is not None:
         (env_dir / "Dockerfile").write_text(dockerfile)
     if compose:
-        (env_dir / "docker-compose.yaml").write_text("services: {}\n")
+        (env_dir / "docker-compose.yaml").write_text(COMPOSE_YAML)
     trial_paths = TrialPaths(tmp_path / "trial")
     trial_paths.mkdir()
     return TenkiEnvironment(
@@ -125,11 +139,6 @@ def test_vm_disk_has_a_floor_and_can_be_overridden(tmp_path):
 def test_oversized_task_is_rejected_rather_than_shrunk(tmp_path):
     with pytest.raises(ValueError, match="at most 16"):
         make_env(tmp_path, cpus=32)._vm_cpus()
-
-
-def test_compose_tasks_are_rejected(tmp_path):
-    with pytest.raises(ValueError, match="docker-compose"):
-        make_env(tmp_path, compose=True)
 
 
 def test_allowlist_network_is_rejected(tmp_path):
@@ -350,3 +359,437 @@ async def test_snapshot_comes_from_env_var(tmp_path, monkeypatch):
     await started(make_env(tmp_path / "b", env_kwargs={"image": "acme/base"}))
     assert "snapshot_id" not in FakeSandbox.create_kwargs
     assert FakeSandbox.create_kwargs["image"] == "acme/base"
+
+
+# ── Docker Compose tasks ─────────────────────────────────────────────────
+
+LOG_MOUNTS = [
+    {"type": "bind", "source": "/local/trial/agent", "target": "/logs/agent"},
+    {"type": "bind", "source": "/local/trial/verifier", "target": "/logs/verifier"},
+]
+
+
+def compose_calls(sandbox: FakeSandbox) -> list[dict]:
+    return [call for call in sandbox.calls if call["argv"][:2] == ["docker", "compose"]]
+
+
+def compose_files(argv: list[str]) -> list[str]:
+    return [argv[i + 1] for i, arg in enumerate(argv) if arg == "-f"]
+
+
+def compose_subcommand(argv: list[str]) -> list[str]:
+    i = 2
+    while i < len(argv) and argv[i] in ("--project-name", "--project-directory", "-f"):
+        i += 2
+    return argv[i:]
+
+
+def compose_subcommands(sandbox: FakeSandbox) -> list[list[str]]:
+    return [compose_subcommand(call["argv"]) for call in compose_calls(sandbox)]
+
+
+def shell_scripts(sandbox: FakeSandbox) -> list[str]:
+    return [argv[2] for argv in sandbox.argvs() if argv[:2] == ["bash", "-c"]]
+
+
+def project_file(name: str) -> str:
+    return f"{tenki_env.COMPOSE_PROJECT_DIR}/{name}"
+
+
+def harbor_file(name: str) -> str:
+    return f"{tenki_env.COMPOSE_DIR}/{name}"
+
+
+def test_single_container_tasks_do_not_claim_compose(tmp_path):
+    env = make_env(tmp_path)
+    assert env.capabilities.docker_compose is False
+    assert env._compose is None
+
+
+async def test_single_container_rejects_sidecar_operations(tmp_path):
+    env = make_env(tmp_path)
+    await started(env)
+    with pytest.raises(ServiceOperationsUnsupportedError):
+        await env.service_exec("true", service="api")
+
+
+def test_compose_task_is_accepted_without_dockerfile(tmp_path):
+    env = make_env(tmp_path, dockerfile=None, compose=True)
+    assert env.capabilities.docker_compose is True
+    assert env._uses_compose
+
+
+def test_compose_allowlist_is_rejected(tmp_path):
+    policy = NetworkPolicy(network_mode=NetworkMode.ALLOWLIST, allowed_hosts=["pypi.org"])
+    with pytest.raises(ValueError, match="allowlist"):
+        make_env(tmp_path, compose=True, network_policy=policy)
+
+
+def test_compose_allowlist_phase_is_rejected(tmp_path):
+    policy = NetworkPolicy(network_mode=NetworkMode.ALLOWLIST, allowed_hosts=["pypi.org"])
+    with pytest.raises(ValueError, match="allowlist"):
+        make_env(tmp_path, compose=True, env_kwargs={"phase_network_policies": [policy]})
+
+
+async def test_compose_start_sequence(tmp_path):
+    env = make_env(
+        tmp_path,
+        compose=True,
+        env_kwargs={"auto_mounts": LOG_MOUNTS},
+        env={"TASK_SECRET": "s3cret"},
+    )
+    sandbox = await started(env)
+
+    assert tenki_env.COMPOSE_BOOTSTRAP in shell_scripts(sandbox)
+    assert [sub[0] for sub in compose_subcommands(sandbox)][:3] == ["build", "up", "exec"]
+    assert compose_subcommands(sandbox)[1] == ["up", "--detach"]
+    assert compose_subcommands(sandbox)[2] == ["exec", "-T", "main", "true"]
+    assert not any(argv[:2] in (["docker", "build"], ["docker", "run"]) for argv in sandbox.argvs())
+
+    scripts = shell_scripts(sandbox)
+    bootstrap = scripts.index(tenki_env.COMPOSE_BOOTSTRAP)
+    staged = [
+        i
+        for i, script in enumerate(scripts)
+        if script.startswith("mkdir -p ") and "tar -xf" in script
+    ]
+    assert len(staged) == 2 and all(i > bootstrap for i in staged)
+    assert f"-C {tenki_env.COMPOSE_DIR};" in scripts[staged[0]]
+    assert f"-C {tenki_env.COMPOSE_PROJECT_DIR};" in scripts[staged[1]]
+    assert "mkdir -p /logs/agent /logs/verifier && chmod 777 /logs/agent /logs/verifier" in scripts
+
+    build = compose_calls(sandbox)[0]
+    assert build["argv"][2:6] == [
+        "--project-name", "harbor", "--project-directory", tenki_env.COMPOSE_PROJECT_DIR,
+    ]  # fmt: skip
+    assert build["env"]["CONTEXT_DIR"] == tenki_env.COMPOSE_PROJECT_DIR
+    assert build["env"]["MAIN_IMAGE_NAME"] == "hb__my-task"
+    assert build["env"]["TASK_SECRET"] == "s3cret"
+    assert build["env"]["HOST_VERIFIER_LOGS_PATH"] == "/logs/verifier"
+    assert build["timeout"] == 600
+
+
+async def test_compose_stages_harbor_files(tmp_path, monkeypatch):
+    packed: dict[str, dict[str, str]] = {}
+    real_stage = tenki_env.LuxorEnvironment._stage_dir_archive
+
+    async def capture(self, source_dir):
+        packed[str(source_dir)] = {
+            p.name: p.read_text() for p in Path(source_dir).iterdir() if p.is_file()
+        }
+        return await real_stage(self, source_dir)
+
+    monkeypatch.setattr(tenki_env.LuxorEnvironment, "_stage_dir_archive", capture)
+    extra = tmp_path / "extra.yaml"
+    extra.write_text("services: {}\n")
+    env = make_env(
+        tmp_path / "t",
+        compose=True,
+        cpus=2,
+        memory_mb=2048,
+        env={"TASK_SECRET": "s3cret"},
+        env_kwargs={"auto_mounts": LOG_MOUNTS, "extra_docker_compose": [extra]},
+    )
+    await started(env)
+
+    harbor_files = next(files for files in packed.values() if "docker-compose-build.yaml" in files)
+    assert set(harbor_files) == {
+        "docker-compose-build.yaml",
+        "docker-compose-prebuilt.yaml",
+        "docker-compose-no-network.yaml",
+        "docker-compose-extra-0.yaml",
+        "docker-compose-resources.json",
+        "docker-compose-mounts.json",
+        "docker-compose-environment.json",
+    }
+    mounts = json.loads(harbor_files["docker-compose-mounts.json"])["services"]["main"]["volumes"]
+    assert [(m["source"], m["target"]) for m in mounts] == [
+        ("/logs/agent", "/logs/agent"),
+        ("/logs/verifier", "/logs/verifier"),
+    ]
+    resources = json.loads(harbor_files["docker-compose-resources.json"])["services"]["main"]
+    assert resources == {"cpus": 2.0, "mem_limit": "2048m"}
+    environment = json.loads(harbor_files["docker-compose-environment.json"])
+    assert environment["services"]["main"]["environment"] == {"TASK_SECRET": "s3cret"}
+
+
+async def test_compose_file_order(tmp_path):
+    extras = []
+    for name in ("one.yaml", "two.yaml"):
+        extras.append(tmp_path / name)
+        extras[-1].write_text("services: {}\n")
+    env = make_env(tmp_path / "t", compose=True, env_kwargs={"extra_docker_compose": extras})
+    sandbox = await started(env)
+
+    assert compose_files(compose_calls(sandbox)[0]["argv"]) == [
+        harbor_file("docker-compose-resources.json"),
+        harbor_file("docker-compose-build.yaml"),
+        harbor_file("docker-compose-mounts.json"),
+        project_file("docker-compose.yaml"),
+        harbor_file("docker-compose-extra-0.yaml"),
+        harbor_file("docker-compose-extra-1.yaml"),
+        harbor_file("docker-compose-environment.json"),
+    ]
+
+
+async def test_compose_prebuilt_image_uses_prebuilt_template(tmp_path):
+    env = make_env(tmp_path, dockerfile=None, compose=True, docker_image="acme/task:1")
+    sandbox = await started(env)
+    build = compose_calls(sandbox)[0]
+    assert harbor_file("docker-compose-prebuilt.yaml") in compose_files(build["argv"])
+    assert build["env"]["PREBUILT_IMAGE_NAME"] == "acme/task:1"
+
+
+async def test_extra_compose_turns_a_dockerfile_task_into_a_stack(tmp_path):
+    extra = tmp_path / "extra.yaml"
+    extra.write_text("services: {}\n")
+    env = make_env(tmp_path / "t", env_kwargs={"extra_docker_compose": [extra]})
+    assert env.capabilities.docker_compose is True
+    sandbox = await started(env)
+
+    files = compose_files(compose_calls(sandbox)[0]["argv"])
+    assert project_file("docker-compose.yaml") not in files
+    assert harbor_file("docker-compose-extra-0.yaml") in files
+
+
+async def test_verifier_compose_definition_runs_as_a_stack(tmp_path):
+    env = make_env(
+        tmp_path,
+        compose=True,
+        env_dir_name="tests",
+        env_kwargs={"enable_environment_dir_upload": False},
+    )
+    sandbox = await started(env)
+    assert compose_subcommands(sandbox)[0] == ["build"]
+    assert project_file("docker-compose.yaml") in compose_files(compose_calls(sandbox)[0]["argv"])
+
+
+def use_results(monkeypatch, result_for) -> None:
+    monkeypatch.setattr(FakeSandbox, "results", result_for)
+
+
+async def test_compose_build_failure_is_a_build_error(tmp_path, monkeypatch):
+    def result_for(argv):
+        if argv[:2] == ["docker", "compose"] and compose_subcommand(argv) == ["build"]:
+            return FakeResult(exit_code=1, stderr_text="no such file")
+        return FakeResult()
+
+    use_results(monkeypatch, result_for)
+    with pytest.raises(tenki_env.SandboxBuildFailedError, match="no such file"):
+        await make_env(tmp_path, compose=True).start(force_build=False)
+
+
+async def test_compose_exec_targets_main(tmp_path):
+    env = make_env(tmp_path, compose=True, workdir="/app", persistent_env={"A": "1"})
+    sandbox = await started(env)
+    sandbox.calls.clear()
+
+    await env.exec("echo hi", env={"B": "2"}, user="agent", timeout_sec=5)
+
+    call = sandbox.calls[-1]
+    assert compose_subcommand(call["argv"]) == [
+        "exec", "-T", "-w", "/app", "-e", "A=1", "-e", "B=2", "-u", "agent",
+        "main", "bash", "-c", "echo hi",
+    ]  # fmt: skip
+    assert call["timeout"] == 5
+    assert call["privileged"] is True
+
+
+async def test_compose_service_exec_targets_sidecar(tmp_path):
+    env = make_env(tmp_path, compose=True, workdir="/app", persistent_env={"A": "1"})
+    sandbox = await started(env)
+    sandbox.calls.clear()
+
+    await env.service_exec("cat /var/log/api.log", service="api", timeout_sec=30)
+
+    assert compose_subcommand(sandbox.calls[-1]["argv"]) == [
+        "exec", "-T", "api", "sh", "-c", "cat /var/log/api.log",
+    ]  # fmt: skip
+
+
+async def test_compose_upload_file_goes_through_the_vm(tmp_path):
+    env = make_env(tmp_path, compose=True)
+    sandbox = await started(env)
+    sandbox.calls.clear()
+    local = tmp_path / "file.txt"
+    local.write_text("x")
+
+    await env.upload_file(local, "/app/file.txt")
+
+    _, staged = sandbox.fs.uploads[-1]
+    assert staged.startswith(tenki_env.XFER_DIR + "/")
+    move = sandbox.argvs()[0][-1]
+    host_temp = move.split()[-1]
+    assert move.startswith("mkdir -p /tmp && mv -f " + staged)
+    assert compose_subcommand(sandbox.argvs()[1]) == ["cp", host_temp, "main:/app/file.txt"]
+    assert sandbox.argvs()[2][-1] == f"rm -f {host_temp}"
+
+
+async def test_compose_upload_dir_extracts_on_the_vm(tmp_path):
+    env = make_env(tmp_path, compose=True)
+    sandbox = await started(env)
+    sandbox.calls.clear()
+    local = tmp_path / "solution"
+    local.mkdir()
+    (local / "solve.sh").write_text("true")
+
+    await env.upload_dir(local, "/solution")
+
+    extract = sandbox.argvs()[0][-1]
+    host_temp = extract.split()[2]
+    assert "tar -xf" in extract
+    assert compose_subcommand(sandbox.argvs()[1]) == ["cp", f"{host_temp}/.", "main:/solution"]
+
+
+async def test_compose_log_downloads_read_the_vm_bind_mount(tmp_path):
+    env = make_env(tmp_path, compose=True, env_kwargs={"auto_mounts": LOG_MOUNTS})
+    sandbox = await started(env)
+    sandbox.calls.clear()
+
+    await env.download_file("/logs/verifier/reward.txt", tmp_path / "out" / "reward.txt")
+
+    assert not compose_calls(sandbox)
+    assert sandbox.argvs()[0][-1].startswith("cp /logs/verifier/reward.txt " + tenki_env.XFER_DIR)
+    assert (tmp_path / "out" / "reward.txt").read_text() == "downloaded"
+
+
+async def test_compose_sidecar_download_uses_compose_cp(tmp_path):
+    env = make_env(tmp_path, compose=True, env_kwargs={"auto_mounts": LOG_MOUNTS})
+    sandbox = await started(env)
+    sandbox.calls.clear()
+
+    await env.service_download_file("/var/log/api.log", tmp_path / "api.log", service="api")
+
+    cp = compose_subcommand(compose_calls(sandbox)[0]["argv"])
+    assert cp[:2] == ["cp", "api:/var/log/api.log"]
+    assert cp[2].startswith("/tmp/harbor_")
+
+
+async def test_compose_stop_service(tmp_path):
+    env = make_env(tmp_path, compose=True)
+    sandbox = await started(env)
+    await env.stop_service("main")
+    assert compose_subcommand(sandbox.argvs()[-1]) == ["stop", "main"]
+
+
+async def test_compose_static_no_network_uses_harbor_override(tmp_path):
+    no_network = NetworkPolicy(network_mode=NetworkMode.NO_NETWORK)
+    env = make_env(
+        tmp_path,
+        compose=True,
+        network_policy=no_network,
+        env_kwargs={"phase_network_policies": [no_network, no_network]},
+    )
+    sandbox = await started(env)
+
+    files = compose_files(compose_calls(sandbox)[0]["argv"])
+    assert files[-1] == harbor_file("docker-compose-no-network.yaml")
+    assert ["up", "--detach"] in compose_subcommands(sandbox)
+    assert not any(argv[:3] == ["docker", "network", "disconnect"] for argv in sandbox.argvs())
+    with pytest.raises(RuntimeError, match="cannot be made public"):
+        await env.set_network_policy(NetworkPolicy(network_mode=NetworkMode.PUBLIC))
+
+
+class FakeDockerNetworks:
+    """Tracks which networks the fake main container is attached to."""
+
+    def __init__(self, reattach_on_start: bool = False):
+        self.attached = {"harbor_default": ["harbor-main-1", "main"]}
+        self.reattach_on_start = reattach_on_start
+
+    def __call__(self, argv):
+        if argv[:2] == ["docker", "compose"]:
+            sub = compose_subcommand(argv)
+            if sub[:1] == ["ps"]:
+                return FakeResult(stdout_text="c0ffee\n")
+            if sub[:3] == ["up", "--detach", "--no-recreate"] and self.reattach_on_start:
+                self.attached = {"harbor_default": ["main"]}
+        if argv[:2] == ["docker", "inspect"]:
+            networks = {name: {"Aliases": aliases} for name, aliases in self.attached.items()}
+            return FakeResult(stdout_text=json.dumps(networks or {"none": {"Aliases": None}}))
+        if argv[:3] == ["docker", "network", "disconnect"]:
+            self.attached.pop(argv[3])
+        if argv[:3] == ["docker", "network", "connect"]:
+            self.attached[argv[-2]] = [a.removeprefix("--alias=") for a in argv[3:-2]]
+        return FakeResult()
+
+
+async def test_compose_dynamic_no_network_detaches_main_before_it_starts(tmp_path, monkeypatch):
+    networks = FakeDockerNetworks()
+    use_results(monkeypatch, networks)
+    no_network = NetworkPolicy(network_mode=NetworkMode.NO_NETWORK)
+    public = NetworkPolicy(network_mode=NetworkMode.PUBLIC)
+    env = make_env(
+        tmp_path,
+        compose=True,
+        network_policy=no_network,
+        env_kwargs={"phase_network_policies": [public, no_network]},
+    )
+    sandbox = await started(env)
+
+    files = compose_files(compose_calls(sandbox)[0]["argv"])
+    assert harbor_file("docker-compose-no-network.yaml") not in files
+    steps = [
+        argv[:3] if argv[:2] != ["docker", "compose"] else compose_subcommand(argv)
+        for argv in sandbox.argvs()
+        if argv[:2] in (["docker", "compose"], ["docker", "network"])
+    ]
+    assert steps[:5] == [
+        ["build"],
+        ["up", "--no-start"],
+        ["ps", "--all", "--quiet", "main"],
+        ["docker", "network", "disconnect"],
+        ["up", "--detach", "--no-recreate"],
+    ]
+    assert networks.attached == {}
+
+    await env.set_network_policy(public)
+    assert sandbox.argvs()[-1] == [
+        "docker", "network", "connect", "--alias=harbor-main-1", "--alias=main",
+        "harbor_default", "c0ffee",
+    ]  # fmt: skip
+    assert networks.attached == {"harbor_default": ["harbor-main-1", "main"]}
+
+    await env.set_network_policy(no_network)
+    assert sandbox.argvs()[-1] == ["docker", "network", "disconnect", "harbor_default", "c0ffee"]
+    assert networks.attached == {}
+
+
+async def test_compose_public_start_can_switch_offline(tmp_path, monkeypatch):
+    networks = FakeDockerNetworks()
+    use_results(monkeypatch, networks)
+    no_network = NetworkPolicy(network_mode=NetworkMode.NO_NETWORK)
+    env = make_env(tmp_path, compose=True, env_kwargs={"phase_network_policies": [no_network]})
+    sandbox = await started(env)
+    assert ["up", "--detach"] in compose_subcommands(sandbox)
+    assert networks.attached
+
+    await env.set_network_policy(no_network)
+    assert networks.attached == {}
+    assert sandbox.argvs()[-1][:3] == ["docker", "network", "disconnect"]
+
+
+async def test_compose_refuses_to_run_if_main_was_reattached(tmp_path, monkeypatch):
+    networks = FakeDockerNetworks(reattach_on_start=True)
+    use_results(monkeypatch, networks)
+    no_network = NetworkPolicy(network_mode=NetworkMode.NO_NETWORK)
+    public = NetworkPolicy(network_mode=NetworkMode.PUBLIC)
+    env = make_env(
+        tmp_path,
+        compose=True,
+        network_policy=no_network,
+        env_kwargs={"phase_network_policies": [public]},
+    )
+    with pytest.raises(RuntimeError, match="cannot enforce no-network"):
+        await env.start(force_build=False)
+
+
+def test_compose_bootstrap_installs_the_plugin():
+    assert "docker-compose-v2" in tenki_env.DOCKER_BOOTSTRAP
+    assert "docker compose version" in tenki_env.COMPOSE_BOOTSTRAP
+    assert "docker-compose-v2" in tenki_env.COMPOSE_BOOTSTRAP
+
+
+async def test_single_container_start_skips_compose_bootstrap(tmp_path):
+    sandbox = await started(make_env(tmp_path))
+    assert tenki_env.COMPOSE_BOOTSTRAP not in shell_scripts(sandbox)
