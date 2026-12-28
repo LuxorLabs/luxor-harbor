@@ -31,6 +31,8 @@ TEMPLATE_TAG = "harbor"
 TEMPLATE_PREFIX = "harbor-"
 # Changes whenever the same Dockerfile should build into a different template.
 _FORMAT = "1"
+# BuildKit's rule for a line that continues: one trailing backslash, not an escaped one.
+_CONTINUES = re.compile(r"(?:^|[^\\])\\[ \t]*$")
 # Syntax that instructions() doesn't follow.
 _UNPARSED = re.compile(r"<<|^\s*#\s*escape\s*=", re.IGNORECASE | re.MULTILINE)
 
@@ -58,7 +60,7 @@ def instructions(text: str) -> list[tuple[str, str]]:
             found.append(("" if skipped else words[0].upper(), line))
         # Comments and blank lines don't end a continued instruction.
         if not skipped:
-            continued = line.rstrip().endswith("\\")
+            continued = _CONTINUES.search(line.rstrip("\r\n")) is not None
     return found
 
 

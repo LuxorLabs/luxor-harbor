@@ -37,6 +37,7 @@ IMAGE_RUNTIME_PATH = "/etc/luxor/image-runtime.json"
 SIGKILL_EXIT_CODE = 137
 GUEST_RESTART_TIMEOUT_SEC = 15
 TRANSFER_CHUNK_BYTES = 1 << 20
+CLEANUP_TIMEOUT_SEC = 10
 # Account names Luxor's exec accepts.
 _ACCOUNT_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9._-]{0,31}")
 _CHANGED_WHILE_READ = ("file changed as we read it", "File removed before we read it")
@@ -49,7 +50,8 @@ _LOCAL = rb"(?:localhost|127\.0\.0\.1|0\.0\.0\.0)"
 _RESERVED_PORT_USE = re.compile(
     rb"\bsshd\b|openssh-server|\bdropbear\b|\bservice ssh\b|\bssh server\b"
     rb"|ssh://\S*?" + _LOCAL + rb"\b"
-    rb"|\bports?[ =:]*(?:22|7681)\b|" + _LOCAL + rb":(?:22|7681)\b"
+    rb"|(?:\bports?|\s-p)[ =:]*(?:22|7681)\b|" + _LOCAL + rb":(?:22|7681)\b"
+    rb"|\bttyd\b|(?:\bon|" + _LOCAL + rb") 7681\b"
     rb"|\bEXPOSE\b[^\n]*\b(?:22|7681)\b"
     # git@localhost:/repo, but not the user in postgres://me:pw@localhost:5432.
     rb"|(?<![\w.:/-])[\w.-]+@" + _LOCAL + rb"\b(?!:\d)",
@@ -338,14 +340,15 @@ class NativeContainer:
                     staged, _read_chunks(source), mode=0o600, user="root"
                 )
             yield staged
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             await self._remove(staged)
             raise
 
     async def _remove(self, path: str) -> None:
-        """Best-effort, so it never hides the error that led to it."""
+        """Best-effort and brief, so it neither hides nor holds up what led to it."""
         try:
-            await self._shell(f"rm -f {path}", timeout_sec=60)
+            async with asyncio.timeout(CLEANUP_TIMEOUT_SEC):
+                await self._shell(f"rm -f {path}", timeout_sec=CLEANUP_TIMEOUT_SEC)
         except Exception as exc:
             logger.debug(f"Removing {path} from the VM failed: {exc}")
 

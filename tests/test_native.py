@@ -261,6 +261,11 @@ async def test_tasks_that_need_docker(tmp_path, monkeypatch, kwargs, reason):
         ("tests/test.py", "postgresql://postgres:pw@localhost:5432/db", False),
         ("tests/test.py", "postgres://me@localhost/db", False),
         ("tests/data.csv", "id,7681,x", False),
+        ("instruction.md", "The terminal runs on 7681.", True),
+        ("instruction.md", "Connect to localhost 7681.", True),
+        ("tests/test.sh", "webterm -p 7681 &", True),
+        ("environment/Dockerfile", "FROM x\nRUN apt-get install -y ttyd\n", True),
+        ("instruction.md", "Due on 22 March; run mkdir -p 2200.", False),
     ],
 )
 def test_uses_reserved_port(tmp_path, path, text, reserved):
@@ -813,6 +818,10 @@ async def test_template_name_taken_by_something_else(tmp_path, templates, waits)
         ("FROM x\nRUN a \\\n  # note\n  CMD b\n", "FROM x\nRUN a \\\n  # note\n  CMD b\n"),
         ("FROM x\nRUN a \\\n  entrypoint b\n", "FROM x\nRUN a \\\n  entrypoint b\n"),
         ("# CMD a\nFROM x\n", "# CMD a\nFROM x\n"),
+        # As BuildKit reads them: only a single trailing backslash continues the line.
+        ("FROM x\nRUN a\\\\\nCMD b\n", "FROM x\nRUN a\\\\\n"),
+        ("FROM x\nRUN a\\\\\\\nCMD b\n", "FROM x\nRUN a\\\\\\\n"),
+        ("FROM x\nRUN a \\ \n\\\nCMD b\n", "FROM x\nRUN a \\ \n\\\nCMD b\n"),
         ("FROM x\nENV CMD=a\nRUN echo CMD\n", "FROM x\nENV CMD=a\nRUN echo CMD\n"),
         ("FROM x\nRUN cat <<E\nhi\nE\n", "FROM x\nRUN cat <<E\nhi\nE\n"),
     ],
@@ -1052,6 +1061,31 @@ async def test_failed_upload_removes_the_staged_file(tmp_path, monkeypatch):
         with pytest.raises(SandboxError, match="connection lost"):
             await upload
         assert sandbox.calls[-1]["argv"][2].startswith("rm -f /tmp/.harbor-")
+
+
+async def test_cancelled_upload_removes_the_staged_file(tmp_path, monkeypatch):
+    env, sandbox = await booted(tmp_path, monkeypatch)
+    (tmp_path / "f").write_text("x")
+
+    async def stalls(*args, **kwargs):
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(sandbox.fs, "write_stream", stalls)
+    task = asyncio.create_task(env.upload_file(tmp_path / "f", "/f"))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert sandbox.calls[-1]["argv"][2].startswith("rm -f /tmp/.harbor-")
+
+    # A VM that no longer answers doesn't hold the cancellation up.
+    monkeypatch.setattr("luxor_harbor.native.CLEANUP_TIMEOUT_SEC", 0.05)
+    monkeypatch.setattr(env._native, "_run", stalls)
+    task = asyncio.create_task(env.upload_file(tmp_path / "f", "/f"))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 5)
 
 
 async def test_failed_cleanup_does_not_hide_the_error(tmp_path, monkeypatch):
