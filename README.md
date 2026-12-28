@@ -121,8 +121,7 @@ the first trial of a private image waits for Luxor to prepare it.
 
 ## How it works
 
-Luxor VMs boot Luxor images, not OCI images, so the task's container runs under
-Docker inside the VM:
+Tasks that don't boot directly run under Docker inside the VM:
 
 1. Create a Luxor session sized to the task (`cpus`, `memory_mb`, `storage_mb`).
 2. Install and start Docker in the VM (about 12 s on the base image).
@@ -170,12 +169,12 @@ the tasks themselves, not the environment:
 
 Pass with `--ek key=value` or under `environment.kwargs` in a job config.
 
-| Option                  | Default                                               |                                                                                    |
-| ----------------------- | ----------------------------------------------------- | ---------------------------------------------------------------------------------- |
-| `max_duration_sec`      | `7200`                                                | Hard VM lifetime, so a crashed run can't leak a VM. Capped by the workspace limit. |
-| `disk_size_gb`          | task storage + 30 GB, min 50                          | VM disk, which also holds the image layers.                                        |
-| `image` / `snapshot_id` | `LUXOR_HARBOR_SNAPSHOT_ID`, else the Luxor base image | Start from a Luxor image or snapshot, e.g. one from `luxor-harbor prepare`.        |
-| `base_url`              | `LUXOR_API_ENDPOINT`, else `https://api.luxor.ai`     | Luxor API endpoint.                                                                |
+| Option                  | Default                                                     |                                                                                                     |
+| ----------------------- | ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `max_duration_sec`      | `7200`                                                      | Hard VM lifetime, so a crashed run can't leak a VM. Capped by the workspace limit.                  |
+| `disk_size_gb`          | task storage + 30 GB, min 50; + 10 GB when booting directly | VM disk, which also holds the image layers.                                                         |
+| `image` / `snapshot_id` | `LUXOR_HARBOR_SNAPSHOT_ID`, else the Luxor base image       | Start the VM that runs Docker from a Luxor image or snapshot, e.g. one from `luxor-harbor prepare`. |
+| `base_url`              | `LUXOR_API_ENDPOINT`, else `https://api.luxor.ai`           | Luxor API endpoint.                                                                                 |
 
 Credentials are read from `LUXOR_AUTH_TOKEN`, then `LUXOR_API_KEY`.
 `LUXOR_API_KEY` is only used when it starts with `lx_` or `tk_`; any other value
@@ -186,7 +185,7 @@ is ignored.
 | Feature                                                           | Status                                |
 | ----------------------------------------------------------------- | ------------------------------------- |
 | Prebuilt `docker_image` tasks (all of Terminal-Bench 2.0)         | Yes                                   |
-| Dockerfile tasks (built in the VM)                                | Yes                                   |
+| Dockerfile tasks                                                  | Yes                                   |
 | `network_mode = "no-network"`, including switching between phases | Yes                                   |
 | `docker-compose.yaml` tasks and `--extra-docker-compose`          | Yes                                   |
 | `network_mode = "allowlist"`, including switching between phases  | Yes, also in Compose tasks            |
