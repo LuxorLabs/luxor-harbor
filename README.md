@@ -84,7 +84,7 @@ trial's log says how it ran, and so does `luxor-harbor sessions`.
 - Images that unpack to more than 10 GB, or have no `/bin/sh` or no `tar`.
 - Dockerfiles with several stages or an `ENTRYPOINT`, or with a `COPY` onto a base image
   that has no CA certificates, such as plain `ubuntu` and `debian`.
-- Tasks whose instructions, tests or Dockerfile mention an SSH server. Luxor's own SSH
+- Tasks whose files mention an SSH server. Luxor's own SSH
   server and web terminal hold ports 22 and 7681 when the image is the VM.
 - `--force-build` with a Dockerfile, and runs that pass `image` or `snapshot_id`.
 - Workspaces at their limit of prepared images, 100 by default.

@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import posixpath
 import re
 import shlex
 import tempfile
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -27,6 +29,8 @@ from luxor_ai import SandboxError, SessionTerminatedError
 
 if TYPE_CHECKING:
     from luxor_ai import AsyncSandbox
+
+logger = logging.getLogger(__name__)
 
 # Written by Luxor's image converter: the image's workdir, env, entrypoint and cmd.
 IMAGE_RUNTIME_PATH = "/etc/luxor/image-runtime.json"
@@ -40,10 +44,15 @@ _CHANGED_WHILE_READ = ("file changed as we read it", "File removed before we rea
 # Luxor's guest agent listens on ports 22 (SSH) and 7681 (web terminal) of a VM booted
 # from an image, so a task can't run its own server there. One whose outcome depends on
 # those ports has to mention them to the agent, the verifier or the image build.
+# A wrong match only costs the faster start; a missed one can change the task's result.
+_LOCAL = rb"(?:localhost|127\.0\.0\.1|0\.0\.0\.0)"
 _RESERVED_PORT_USE = re.compile(
-    rb"\bsshd\b|openssh-server|\bdropbear\b|\bservice ssh\b|\bssh server\b|ssh://"
-    rb"|\bports?[ =:]*22\b|(?:localhost|127\.0\.0\.1|0\.0\.0\.0):22\b"
-    rb"|\w@(?:localhost|127\.0\.0\.1)\b|\bEXPOSE\b[^\n]*\b22\b|\b7681\b",
+    rb"\bsshd\b|openssh-server|\bdropbear\b|\bservice ssh\b|\bssh server\b"
+    rb"|ssh://\S*?" + _LOCAL + rb"\b"
+    rb"|\bports?[ =:]*(?:22|7681)\b|" + _LOCAL + rb":(?:22|7681)\b"
+    rb"|\bEXPOSE\b[^\n]*\b(?:22|7681)\b"
+    # git@localhost:/repo, but not the user in postgres://me:pw@localhost:5432.
+    rb"|(?<![\w.:/-])[\w.-]+@" + _LOCAL + rb"\b(?!:\d)",
     re.IGNORECASE,
 )
 _SCANNED_FILE_MAX_BYTES = 1 << 20
@@ -109,7 +118,8 @@ def uses_reserved_port(environment_dir: Path) -> bool:
     files = list(environment_dir.rglob("*"))
     if (task_dir / "task.toml").exists():
         files += [task_dir / "instruction.md"]
-        files += [path for name in ("tests", "steps") for path in (task_dir / name).rglob("*")]
+        for name in ("tests", "steps", "solution"):
+            files += (task_dir / name).rglob("*")
     return any(
         path.is_file()
         and path.stat().st_size <= _SCANNED_FILE_MAX_BYTES
@@ -134,16 +144,18 @@ def resolve_account(user: str, passwd: str, group: str) -> GuestAccount:
     """
     accounts = [f for line in passwd.splitlines() if len(f := line.split(":")) >= 7]
     owner, _, owner_group = user.partition(":")
+    # str.isdecimal() alone also accepts digits of other scripts.
+    owner_is_id = owner.isascii() and owner.isdecimal()
     account = next((f for f in accounts if f[0] == owner), None) or next(
-        (f for f in accounts if owner.isdecimal() and f[2] == owner), None
+        (f for f in accounts if owner_is_id and f[2] == owner), None
     )
-    if account is None and not owner.isdecimal():
+    if account is None and not owner_is_id:
         raise UnknownUserError(f"unable to find user {owner}: no matching entries in /etc/passwd")
     uid, gid, home = (account[2], account[3], account[5]) if account else (owner, "0", "/")
     if owner_group:
         groups = [f for line in group.splitlines() if len(f := line.split(":")) >= 3]
         listed = next((f[2] for f in groups if f[0] == owner_group), None)
-        if listed is None and not owner_group.isdecimal():
+        if listed is None and not (owner_group.isascii() and owner_group.isdecimal()):
             raise UnknownUserError(
                 f"unable to find group {owner_group}: no matching entries in /etc/group"
             )
@@ -316,48 +328,77 @@ class NativeContainer:
 
     # ── File transfer ────────────────────────────────────────────────────
 
-    async def _stage(self, source: Path, suffix: str = "") -> str:
+    @asynccontextmanager
+    async def _staged(self, source: Path, suffix: str = "") -> AsyncIterator[str]:
+        """Upload *source* to a temporary path. The body removes it, unless it fails."""
         staged = f"/tmp/.harbor-{uuid4().hex}{suffix}"
-        await self._sandbox.fs.write_stream(staged, _read_chunks(source), mode=0o600, user="root")
-        return staged
+        try:
+            async with self._transfer_deadline():
+                await self._sandbox.fs.write_stream(
+                    staged, _read_chunks(source), mode=0o600, user="root"
+                )
+            yield staged
+        except Exception:
+            await self._remove(staged)
+            raise
+
+    async def _remove(self, path: str) -> None:
+        """Best-effort, so it never hides the error that led to it."""
+        try:
+            await self._shell(f"rm -f {path}", timeout_sec=60)
+        except Exception as exc:
+            logger.debug(f"Removing {path} from the VM failed: {exc}")
+
+    @asynccontextmanager
+    async def _transfer_deadline(self) -> AsyncIterator[None]:
+        try:
+            async with asyncio.timeout(self._transfer_timeout_sec):
+                yield
+        except TimeoutError as exc:
+            raise RuntimeError(
+                f"File transfer timed out after {self._transfer_timeout_sec} seconds"
+            ) from exc
 
     async def _fetch(self, path: str, target: Path) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
         partial = target.with_name(f".{target.name}.{uuid4().hex}")
         try:
             with partial.open("wb") as sink:
-                async for chunk in self._sandbox.fs.read_stream(path, user="root"):
-                    await asyncio.to_thread(sink.write, chunk)
+                async with self._transfer_deadline():
+                    async for chunk in self._sandbox.fs.read_stream(path, user="root"):
+                        await asyncio.to_thread(sink.write, chunk)
             os.replace(partial, target)
         finally:
             partial.unlink(missing_ok=True)
 
     async def upload_file(self, source_path: Path | str, target_path: str) -> None:
         source = Path(source_path)
-        staged = await self._stage(source)
-        # cp rather than a direct write: it follows symlinks and replaces running binaries.
-        await self._shell(
-            f"s={shlex.quote(staged)} t={shlex.quote(target_path)}\n"
-            f'[ ! -d "$t" ] || t=$t/{shlex.quote(source.name)}\n'
-            f"mkdir -p {shlex.quote(posixpath.dirname(target_path) or '/')} "
-            f'&& cp -f "$s" "$t" && chmod {source.stat().st_mode & 0o777:o} "$t"\n'
-            'rc=$?; rm -f "$s"; exit $rc',
-            timeout_sec=self._transfer_timeout_sec,
-            check=True,
-        )
+        mode = f"{source.stat().st_mode & 0o777:o}"
+        async with self._staged(source) as staged:
+            # cp rather than a direct write: it follows symlinks and replaces running binaries.
+            await self._shell(
+                f"s={shlex.quote(staged)} t={shlex.quote(target_path)}\n"
+                f'[ ! -d "$t" ] || t=$t/{shlex.quote(source.name)}\n'
+                f"mkdir -p {shlex.quote(posixpath.dirname(target_path) or '/')} "
+                f'&& cp -f "$s" "$t" && chmod {mode} "$t"\n'
+                'rc=$?; rm -f "$s"; exit $rc',
+                timeout_sec=self._transfer_timeout_sec,
+                check=True,
+            )
 
     async def upload_dir(self, source_dir: Path | str, target_dir: str) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp) / "upload.tar"
             pack_dir_to_file(source_dir, archive, compress=False)
-            staged = await self._stage(archive, ".tar")
-        target = shlex.quote(target_dir)
-        # -o: files belong to root, not to whichever ids the Harbor host uses.
-        await self._shell(
-            f"mkdir -p {target} && tar -xof {staged} -C {target}; rc=$?; rm -f {staged}; exit $rc",
-            timeout_sec=self._transfer_timeout_sec,
-            check=True,
-        )
+            target = shlex.quote(target_dir)
+            async with self._staged(archive, ".tar") as staged:
+                # -o: files belong to root, not to whichever ids the Harbor host uses.
+                await self._shell(
+                    f"mkdir -p {target} && tar -xof {staged} -C {target}; "
+                    f"rc=$?; rm -f {staged}; exit $rc",
+                    timeout_sec=self._transfer_timeout_sec,
+                    check=True,
+                )
 
     async def download_file(self, source_path: str, target_path: Path | str) -> None:
         await self._fetch(source_path, Path(target_path))
@@ -378,4 +419,4 @@ class NativeContainer:
                 await self._fetch(packed, archive)
                 extract_dir_from_file(archive, target_dir)
         finally:
-            await self._shell(f"rm -f {packed}", timeout_sec=60)
+            await self._remove(packed)

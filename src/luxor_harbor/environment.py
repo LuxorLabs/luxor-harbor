@@ -685,11 +685,14 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                 create_task.cancel()
             raise
         self.logger.debug(f"Created Luxor session {self._sandbox.id}")
-        if not native or self._runtime is Runtime.NATIVE:
+        if not native:
             await self._sandbox.wait_ready(timeout=READY_TIMEOUT_SEC)
             return
+        limit = NATIVE_READY_TIMEOUT_SEC if self._runtime is Runtime.AUTO else READY_TIMEOUT_SEC
+        # Preparing the image may have used most of Harbor's start timeout.
+        remaining = self._start_deadline - asyncio.get_running_loop().time()
         try:
-            await self._sandbox.wait_ready(timeout=NATIVE_READY_TIMEOUT_SEC)
+            await self._sandbox.wait_ready(timeout=max(min(limit, remaining), 1))
         except (SandboxError, TimeoutError) as exc:
             raise NativeUnsupportedError(f"the VM did not become ready: {exc}") from exc
 

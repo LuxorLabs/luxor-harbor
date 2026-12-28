@@ -254,7 +254,13 @@ async def test_tasks_that_need_docker(tmp_path, monkeypatch, kwargs, reason):
         ("environment/Dockerfile", "FROM x\nRUN apt-get install -y openssh-server\n", True),
         ("environment/Dockerfile", "FROM x\nEXPOSE 80 22\n", True),
         ("instruction.md", "Listen on port 2222 or 8022. Clone git@github.com:a/b.", False),
-        ("solution/solve.sh", "service ssh start", False),
+        ("solution/solve.sh", "service ssh start", True),
+        ("tests/test.sh", "git clone ssh://git@localhost/repo", True),
+        ("tests/test.sh", "curl 127.0.0.1:7681", True),
+        ("instruction.md", "Clone ssh://git@github.com/a/b.", False),
+        ("tests/test.py", "postgresql://postgres:pw@localhost:5432/db", False),
+        ("tests/test.py", "postgres://me@localhost/db", False),
+        ("tests/data.csv", "id,7681,x", False),
     ],
 )
 def test_uses_reserved_port(tmp_path, path, text, reserved):
@@ -514,6 +520,19 @@ async def test_vm_that_cannot_run_the_task_is_replaced(tmp_path, monkeypatch, vm
     assert luxor.sandboxes[0].closed
 
 
+@pytest.mark.parametrize(
+    ("runtime", "build_timeout_sec", "expected"),
+    [("auto", 600, 90), ("native", 600, 300), ("auto", 40, 30), ("native", 40, 30), ("auto", 5, 1)],
+)
+async def test_ready_wait_stays_within_harbors_start_timeout(
+    tmp_path, monkeypatch, runtime, build_timeout_sec, expected
+):
+    luxor = use(monkeypatch, Luxor())
+    env = native_env(tmp_path, runtime=runtime, build_timeout_sec=build_timeout_sec)
+    await env.start(force_build=False)
+    assert luxor.sandboxes[0].ready_timeout == pytest.approx(expected, abs=1)
+
+
 async def test_cancelled_native_start_keeps_the_vm_for_cleanup(tmp_path, monkeypatch):
     class Slow(NativeVM):
         async def wait_ready(self, timeout):
@@ -756,6 +775,7 @@ async def test_dockerfile_build_that_just_finished_is_booted(tmp_path, templates
     [
         ("FROM x\nENTRYPOINT serve\n", None, "sets an ENTRYPOINT"),
         ("FROM x\nRUN <<E\ntrue\nE\nCMD a\n", None, "CMD and a heredoc"),
+        ("# escape=`\nFROM x\nCMD a\n", None, "escape directive"),
         ("FROM x AS b\nFROM y\n", ValueError("Dockerfile line 2: second FROM"), "second FROM"),
         ("FROM x\n", QuotaExceededError("IMAGE_TEMPLATE_LIMIT_REACHED: 100"), "LIMIT_REACHED"),
         ("FROM x\n", SandboxError("permission denied"), "starting its build failed: permission"),
@@ -787,6 +807,12 @@ async def test_template_name_taken_by_something_else(tmp_path, templates, waits)
         ('FROM x\nCMD ["a"]\nRUN b\n', "FROM x\nRUN b\n"),
         ("FROM x\n  cmd a \\\n  b\nRUN c", "FROM x\nRUN c"),
         ("FROM x\nCMD a", "FROM x\n"),
+        ("FROM x\nCMD a \\\n# note\n\n  b\nRUN c\n", "FROM x\nRUN c\n"),
+        # Lines of other instructions that start with the same word.
+        ("FROM x\nRUN env \\\n  cmd --a\nCMD z\n", "FROM x\nRUN env \\\n  cmd --a\n"),
+        ("FROM x\nRUN a \\\n  # note\n  CMD b\n", "FROM x\nRUN a \\\n  # note\n  CMD b\n"),
+        ("FROM x\nRUN a \\\n  entrypoint b\n", "FROM x\nRUN a \\\n  entrypoint b\n"),
+        ("# CMD a\nFROM x\n", "# CMD a\nFROM x\n"),
         ("FROM x\nENV CMD=a\nRUN echo CMD\n", "FROM x\nENV CMD=a\nRUN echo CMD\n"),
         ("FROM x\nRUN cat <<E\nhi\nE\n", "FROM x\nRUN cat <<E\nhi\nE\n"),
     ],
@@ -951,7 +977,13 @@ def test_resolve_account_edge_cases():
     assert resolve_account("1x", "1x:x:5:6::/h:/bin/sh\n", "").name == "harbor-5-6"
     assert resolve_account("7", PASSWD.rstrip("\n"), GROUP).passwd_entry.startswith("\n")
     assert resolve_account("7", "", "").passwd_entry == "harbor-7-0:x:7:0::/:/bin/sh\n"
-    for user, missing in (("ghost", "user ghost"), ("agent:ghosts", "group ghosts")):
+    # Digits of other scripts aren't ids, and must not reach /etc/passwd.
+    for user, missing in (
+        ("ghost", "user ghost"),
+        ("agent:ghosts", "group ghosts"),
+        ("\u0661\u0660", "user \u0661"),
+        ("7:\u0661\u0660", "group \u0661"),
+    ):
         with pytest.raises(UnknownUserError, match=f"unable to find {missing}"):
             resolve_account(user, PASSWD, GROUP)
 
@@ -1006,6 +1038,54 @@ async def test_download_file_leaves_nothing_behind_on_failure(tmp_path, monkeypa
     with pytest.raises(SandboxError):
         await env.download_file("/logs/missing", tmp_path / "out" / "b")
     assert [p.name for p in (tmp_path / "out").iterdir()] == ["a"]
+
+
+async def test_failed_upload_removes_the_staged_file(tmp_path, monkeypatch):
+    env, sandbox = await booted(tmp_path, monkeypatch)
+    (tmp_path / "f").write_text("x")
+
+    async def drops(path, chunks, *, mode, user):
+        raise SandboxError("connection lost")
+
+    monkeypatch.setattr(sandbox.fs, "write_stream", drops)
+    for upload in (env.upload_file(tmp_path / "f", "/f"), env.upload_dir(tmp_path, "/d")):
+        with pytest.raises(SandboxError, match="connection lost"):
+            await upload
+        assert sandbox.calls[-1]["argv"][2].startswith("rm -f /tmp/.harbor-")
+
+
+async def test_failed_cleanup_does_not_hide_the_error(tmp_path, monkeypatch):
+    env, _ = await booted(tmp_path, monkeypatch)
+
+    async def gone(argv, **kwargs):
+        if argv[2].startswith("rm -f "):
+            raise SandboxError("VM is gone")
+        return ExecResult(stderr="tar: /logs: Cannot open", return_code=2)
+
+    monkeypatch.setattr(env._native, "_run", gone)
+    with pytest.raises(RuntimeError, match="Packing /logs in the VM failed.*Cannot open"):
+        await env.download_dir("/logs", tmp_path / "out")
+
+
+async def test_stalled_transfers_time_out(tmp_path, monkeypatch):
+    env, sandbox = await booted(tmp_path, monkeypatch)
+    (tmp_path / "f").write_text("x")
+    env._native._transfer_timeout_sec = 0.05
+
+    async def stalls(*args, **kwargs):
+        await asyncio.sleep(60)
+
+    async def stalls_reading(*args, **kwargs):
+        await asyncio.sleep(60)
+        yield b""
+
+    monkeypatch.setattr(sandbox.fs, "write_stream", stalls)
+    monkeypatch.setattr(sandbox.fs, "read_stream", stalls_reading)
+    with pytest.raises(RuntimeError, match="File transfer timed out after 0.05 seconds"):
+        await env.upload_file(tmp_path / "f", "/f")
+    with pytest.raises(RuntimeError, match="File transfer timed out"):
+        await env.download_file("/f", tmp_path / "out" / "g")
+    assert list((tmp_path / "out").iterdir()) == []
 
 
 async def test_download_dir_unpacks_and_cleans_up(tmp_path, monkeypatch):

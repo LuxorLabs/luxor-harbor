@@ -31,9 +31,8 @@ TEMPLATE_TAG = "harbor"
 TEMPLATE_PREFIX = "harbor-"
 # Changes whenever the same Dockerfile should build into a different template.
 _FORMAT = "1"
-_ENTRYPOINT = re.compile(r"^\s*ENTRYPOINT\b", re.IGNORECASE | re.MULTILINE)
-# With its continuation lines.
-_CMD = re.compile(r"^[ \t]*CMD\b(?:[^\n]*\\[ \t]*\n)*[^\n]*(?:\n|\Z)", re.IGNORECASE | re.MULTILINE)
+# Syntax that instructions() doesn't follow.
+_UNPARSED = re.compile(r"<<|^\s*#\s*escape\s*=", re.IGNORECASE | re.MULTILINE)
 
 # Templates this process built, or rebuilt after another process's build failed.
 _attempted: set[str] = set()
@@ -42,18 +41,41 @@ _locks: dict[tuple[asyncio.AbstractEventLoop, str], asyncio.Lock] = {}
 ATTEMPTS = 5
 
 
+def instructions(text: str) -> list[tuple[str, str]]:
+    """The Dockerfile's instructions, each as its name and its text with continuation lines.
+
+    Joining the texts gives back the Dockerfile.
+    """
+    found: list[tuple[str, str]] = []
+    continued = False
+    for line in text.splitlines(keepends=True):
+        words = line.split()
+        skipped = not words or words[0].startswith("#")
+        if continued:
+            name, body = found[-1]
+            found[-1] = (name, body + line)
+        else:
+            found.append(("" if skipped else words[0].upper(), line))
+        # Comments and blank lines don't end a continued instruction.
+        if not skipped:
+            continued = line.rstrip().endswith("\\")
+    return found
+
+
 def template_dockerfile(text: str) -> str:
     """The Dockerfile without its CMD, which Harbor replaces to keep a container up.
 
     Luxor would run it as the template's start command.
     """
-    if _ENTRYPOINT.search(text):
+    parsed = instructions(text)
+    names = {name for name, _ in parsed}
+    if "ENTRYPOINT" in names:
         raise NativeUnsupportedError("its Dockerfile sets an ENTRYPOINT")
-    if not _CMD.search(text):
+    if "CMD" not in names:
         return text
-    if "<<" in text:
-        raise NativeUnsupportedError("its Dockerfile has a CMD and a heredoc")
-    return _CMD.sub("", text)
+    if _UNPARSED.search(text):
+        raise NativeUnsupportedError("its Dockerfile has a CMD and a heredoc or escape directive")
+    return "".join(body for name, body in parsed if name != "CMD")
 
 
 def template_name(environment_name: str, environment_dir: Path, size: tuple[int, ...]) -> str:
