@@ -8,6 +8,7 @@ import asyncio
 from luxor_ai import AsyncClient, AsyncSandbox, SandboxError
 
 from luxor_harbor import egress
+from luxor_harbor.dockerfile import TEMPLATE_PREFIX, TEMPLATE_TAG
 from luxor_harbor.environment import DOCKER_BOOTSTRAP, SNAPSHOT_ENV_VAR
 
 HARBOR_TAG = "harbor"
@@ -31,6 +32,7 @@ async def _list() -> int:
         info = session.info
         print(
             f"{info.id}  {info.state:<9} {info.cpu_cores} vCPU {info.memory_mb} MB  "
+            f"{info.metadata.get('harbor_runtime', '-'):<6} "
             f"{info.metadata.get('harbor_session_id', info.name)}"
         )
     print(f"{len(sessions)} active Harbor session(s)")
@@ -49,6 +51,22 @@ async def _cleanup() -> int:
             failed += 1
             print(f"failed to terminate {session.info.id}: {exc}")
     print(f"terminated {len(sessions) - failed} of {len(sessions)} Harbor session(s)")
+    return 1 if failed else 0
+
+
+async def _cleanup_images() -> int:
+    client = AsyncClient()
+    templates = await client.templates.list(tags=[TEMPLATE_TAG])
+    ours = [t for t in templates if t.name.startswith(TEMPLATE_PREFIX)]
+    failed = 0
+    for template in ours:
+        try:
+            await client.templates.delete(template.id)
+            print(f"deleted {template.name}")
+        except Exception as exc:
+            failed += 1
+            print(f"failed to delete {template.name}: {exc}")
+    print(f"deleted {len(ours) - failed} of {len(ours)} Dockerfile image(s)")
     return 1 if failed else 0
 
 
@@ -98,9 +116,18 @@ def main() -> None:
     )
     prepare.add_argument("--name", default="harbor-docker-base")
     commands.add_parser("sessions", help="List active Luxor sessions started by Harbor.")
-    commands.add_parser("cleanup", help="Terminate every active Luxor session started by Harbor.")
+    cleanup = commands.add_parser(
+        "cleanup", help="Terminate every active Luxor session started by Harbor."
+    )
+    cleanup.add_argument(
+        "--images",
+        action="store_true",
+        help="Delete the images built from tasks' Dockerfiles instead.",
+    )
     args = parser.parse_args()
     if args.command == "prepare":
         raise SystemExit(asyncio.run(_prepare(args.name)))
+    if args.command == "cleanup" and args.images:
+        raise SystemExit(asyncio.run(_cleanup_images()))
     handler = {"sessions": _list, "cleanup": _cleanup}[args.command]
     raise SystemExit(asyncio.run(handler()))

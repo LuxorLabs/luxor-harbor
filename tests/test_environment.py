@@ -74,9 +74,9 @@ class FakeSandbox:
     async def wait_ready(self, timeout):
         pass
 
-    async def exec(self, *argv, timeout, privileged, env=None):
+    async def exec(self, *argv, timeout, privileged, env=None, **options):
         self.calls.append(
-            {"argv": list(argv), "timeout": timeout, "privileged": privileged, "env": env}
+            {"argv": list(argv), "timeout": timeout, "privileged": privileged, "env": env} | options
         )
         if not privileged and "$HOME" in argv[-1]:
             return FakeResult(stdout_text=f"{VM_HOME}/.harbor")
@@ -127,7 +127,8 @@ def make_env(
         network_policy=network_policy,
         phase_network_policies=phase_network_policies,
         persistent_env=persistent_env,
-        **(env_kwargs or {}),
+        # These tests cover Docker in the VM; test_native.py covers the rest.
+        **{"runtime": "docker"} | (env_kwargs or {}),
     )
 
 
@@ -255,7 +256,12 @@ def test_luxor_auth_token_is_not_prefix_checked(monkeypatch):
 
 
 async def test_prebuilt_image_is_pulled_not_built(tmp_path):
-    env = make_env(tmp_path, docker_image="alexgshaw/task:1", cpus=1, memory_mb=2048)
+    env = make_env(
+        tmp_path,
+        docker_image="alexgshaw/task:1",
+        cpus=1,
+        memory_mb=2048,
+    )
     sandbox = await started(env)
 
     argvs = sandbox.argvs()
@@ -584,6 +590,18 @@ async def test_verifier_compose_definition_runs_as_a_stack(tmp_path):
     assert project_file("docker-compose.yaml") in compose_files(compose_calls(sandbox)[0]["argv"])
 
 
+async def test_uploaded_files_keep_their_mode(tmp_path):
+    local = tmp_path / "run.sh"
+    local.write_text("x")
+    local.chmod(0o755)
+    for compose in (False, True):
+        env = make_env(tmp_path / str(compose), compose=compose)
+        sandbox = await started(env)
+        await env.upload_file(local, "/opt/run.sh")
+        staged = sandbox.fs.uploads[-1][1]
+        assert any(script.startswith(f"chmod 755 {staged} ") for script in shell_scripts(sandbox))
+
+
 def use_results(monkeypatch, result_for) -> None:
     monkeypatch.setattr(FakeSandbox, "results", result_for)
 
@@ -640,7 +658,7 @@ async def test_compose_upload_file_goes_through_the_vm(tmp_path):
     assert staged.startswith(XFER_DIR + "/")
     move = sandbox.argvs()[0][-1]
     host_temp = move.split()[-1]
-    assert move.startswith("mkdir -p /tmp && mv -f " + staged)
+    assert move.startswith(f"chmod 644 {staged} && mkdir -p /tmp && mv -f {staged}")
     assert compose_subcommand(sandbox.argvs()[1]) == ["cp", host_temp, "main:/app/file.txt"]
     assert sandbox.argvs()[2][-1] == f"rm -f {host_temp}"
 

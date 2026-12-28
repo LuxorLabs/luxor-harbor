@@ -17,6 +17,12 @@ export LUXOR_API_KEY=lx_...
 uv run harbor run -t hello-world/hello-world -e luxor_harbor:LuxorEnvironment --agent oracle
 ```
 
+### Upgrading from 0.3
+
+Single-container tasks now [boot their image directly](#booting-the-image-directly)
+once Luxor has prepared it. Pass `--ek runtime=docker` to always run them in Docker,
+as 0.3 did. Options that don't exist, such as a mistyped `--ek` name, are now errors.
+
 ### Upgrading from 0.2
 
 0.3.0 removes the legacy names:
@@ -46,6 +52,72 @@ uv run harbor run -d terminal-bench@2.0 -e luxor_harbor:LuxorEnvironment \
   --agent codex --model openai/your-model-id --n-concurrent 16 \
   --ae OPENAI_BASE_URL=$OPENAI_BASE_URL --ae OPENAI_API_KEY=$OPENAI_API_KEY
 ```
+
+## Booting the image directly
+
+A single-container task with open network access boots its image as the Luxor VM, with
+no Docker in between. The image is the task's prebuilt `docker_image`, or one Luxor
+builds once from its Dockerfile. Setup takes about 3 seconds, against 20 to 30 with
+Docker, and each command starts sooner. The first boot of an image on a Luxor host
+takes longer, while the host downloads it.
+
+Luxor prepares an image the first time a workspace uses it, which takes from under a
+minute to a few minutes. Trials don't wait for that: they run in Docker, as described
+in [How it works](#how-it-works), until the image is ready. Each combination of image,
+CPUs, memory and disk is prepared separately, and so is each version of a Dockerfile
+and the files next to it.
+
+Choose with `--ek runtime=...`:
+
+| `runtime`        | Behavior                                                                                           |
+| ---------------- | -------------------------------------------------------------------------------------------------- |
+| `auto` (default) | Boots the image directly if it is ready, and uses Docker otherwise                                 |
+| `native`         | Waits for the image to be ready and never uses Docker. Tasks that need Docker fail with the reason |
+| `docker`         | Always uses Docker                                                                                 |
+
+Use `native` or `docker` when every trial of a comparison should run the same way. Each
+trial's log says how it ran, and so does `luxor-harbor sessions`.
+
+`auto` uses Docker, and logs why, for:
+
+- Docker Compose tasks, and tasks that restrict the network in any phase.
+- Images that unpack to more than 10 GB, or have no `/bin/sh` or no `tar`.
+- Dockerfiles with several stages or an `ENTRYPOINT`, or with a `COPY` onto a base image
+  that has no CA certificates, such as plain `ubuntu` and `debian`.
+- Tasks whose instructions, tests or Dockerfile mention an SSH server. Luxor's own SSH
+  server and web terminal hold ports 22 and 7681 when the image is the VM.
+- `--force-build` with a Dockerfile, and runs that pass `image` or `snapshot_id`.
+- Workspaces at their limit of prepared images, 100 by default.
+
+Commands behave as they do in Docker: same working directory, users, exit codes,
+background processes and image `ENTRYPOINT`. `root` is root on the whole VM, though, so
+a task can load kernel settings or mount filesystems that a container couldn't.
+
+The VM's disk is the task's storage plus 10 GB for the image; `disk_size_gb` overrides it.
+
+With `auto`, the first use of an image pulls it twice: once for Docker and once to
+prepare it. Later trials don't pull it at all. For a large dataset on Docker Hub, which
+limits anonymous pulls, start with `runtime=native` or add a Docker Hub login as below.
+
+Luxor deletes a prepared `docker_image` after 14 days without use. Images built from
+Dockerfiles stay until you delete them:
+
+```bash
+uv run luxor-harbor cleanup --images
+```
+
+### Private images
+
+Add a login for the registry to the workspace, with an API key that has Secrets access,
+and Luxor uses it to prepare the image:
+
+```bash
+luxor registry credential add ghcr.io --username you --password-stdin < token.txt
+```
+
+If the workspace has several logins for that registry, pass the one to use with
+`--ek registry_credential=<credential id>`. Docker in the VM has no registry logins, so
+the first trial of a private image waits for Luxor to prepare it.
 
 ## How it works
 
@@ -166,6 +238,18 @@ the image.
   talking to, including redirect targets and CDN hostnames.
 - **`network_mode='allowlist' with IPv6 ... is not supported`**: Luxor VMs have
   no IPv6 egress; use hostnames or IPv4 entries.
+
+## Debugging a task
+
+Open a shell in a task's environment, with the [luxor CLI](https://luxor.ai/docs/sandbox/cli)
+installed:
+
+```bash
+uv run harbor task start-env -p path/to/task -e luxor_harbor:LuxorEnvironment -i
+```
+
+The VM keeps running after you leave the shell, until `max_duration_sec`; the command
+prints how to end it sooner.
 
 ## Cleanup
 

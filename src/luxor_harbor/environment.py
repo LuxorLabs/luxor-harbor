@@ -1,12 +1,14 @@
 """Harbor environment backed by Luxor Sandbox VMs.
 
-Each trial gets one Luxor session (a full Ubuntu VM). Luxor cannot boot OCI
-images, so the task's container runs under Docker inside the VM: prebuilt
-``docker_image`` tasks are pulled, Dockerfile tasks are built in the VM, and
-every Harbor operation is routed to that container with ``docker exec`` /
-``docker cp``. Tasks with ``environment/docker-compose.yaml`` (or
-``extra_docker_compose``) run their whole stack with ``docker compose`` in the
-VM instead, through Harbor's shared ``DinDComposeOps`` layer.
+Each trial gets one Luxor session, a full VM. A single-container task with open
+network access boots its image as the VM (see native.py), either the prebuilt
+``docker_image`` or a template built from its Dockerfile (see dockerfile.py).
+Everything else runs under Docker inside an Ubuntu VM: images are pulled or built
+in the VM, and every Harbor operation is routed to that container with
+``docker exec`` / ``docker cp``.
+Tasks with ``environment/docker-compose.yaml`` (or ``extra_docker_compose``)
+run their whole stack with ``docker compose`` in the VM instead, through
+Harbor's shared ``DinDComposeOps`` layer.
 
 Use with ``harbor run -e luxor_harbor:LuxorEnvironment``. Auth comes from
 ``LUXOR_AUTH_TOKEN`` or ``LUXOR_API_KEY``.
@@ -15,18 +17,25 @@ Use with ``harbor run -e luxor_harbor:LuxorEnvironment``. Auth comes from
 from __future__ import annotations
 
 import asyncio
+import difflib
+import inspect
+import itertools
 import json
+import logging
 import math
 import os
 import posixpath
+import random
 import re
 import shlex
 import shutil
 import tempfile
 from collections.abc import Sequence
+from enum import StrEnum
+from functools import cached_property
 from pathlib import Path
 from typing import Any, override
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from harbor.constants import MAIN_SERVICE_NAME
 from harbor.environments.base import BaseEnvironment, ExecResult, SandboxBuildFailedError
@@ -60,9 +69,26 @@ from harbor.environments.docker.compose_env import (
 from harbor.environments.tar_transfer import extract_dir_from_file, pack_dir_to_file
 from harbor.models.task.config import NetworkMode, NetworkPolicy
 from harbor.models.trial.config import ResourceMode, ServiceVolumeConfig
-from luxor_ai import AsyncSandbox, CommandTimeoutError
+from luxor_ai import (
+    AsyncClient,
+    AsyncSandbox,
+    CapabilityUnavailableError,
+    CapacityUnavailableError,
+    CommandTimeoutError,
+    ContainerImageError,
+    ContainerImageNotReadyError,
+    CreateContainerImage,
+    QuotaExceededError,
+    RateLimitedError,
+    RegistryImageNotFoundError,
+    SandboxError,
+    TemplateBuildFailedError,
+    UnavailableError,
+)
 
 from luxor_harbor import egress
+from luxor_harbor.dockerfile import build_log_tail, start_build, template_name
+from luxor_harbor.native import NativeContainer, NativeUnsupportedError, uses_reserved_port
 
 CONTAINER = "main"
 SNAPSHOT_ENV_VAR = "LUXOR_HARBOR_SNAPSHOT_ID"
@@ -87,8 +113,18 @@ DEFAULT_MEMORY_MB = 4096
 DEFAULT_DISK_GB = 50
 IMAGE_DISK_HEADROOM_GB = 30
 
+# A VM booted from the task's image holds it unpacked, which Luxor caps at 10 GB.
+# Luxor takes longer to prepare an image for a bigger disk, so don't oversize it.
+NATIVE_IMAGE_HEADROOM_GB = 10
+NATIVE_DEFAULT_STORAGE_GB = 10
+
 DEFAULT_MAX_DURATION_SEC = 2 * 3600
 READY_TIMEOUT_SEC = 300
+# Booting the task's image takes seconds, so with Docker to fall back on give up sooner.
+NATIVE_READY_TIMEOUT_SEC = 90
+# Harbor cuts start() off at build_timeout_sec; stop waiting just before, to say why.
+START_MARGIN_SEC = 10
+MAX_CREATE_RETRY_WAIT_SEC = 30
 CREATE_CANCEL_GRACE_SEC = 30
 BOOTSTRAP_TIMEOUT_SEC = 600
 CONTAINER_START_TIMEOUT_SEC = 120
@@ -129,6 +165,77 @@ docker compose version >/dev/null
 """
 
 
+# Image problems Docker in the VM would hit too, so retrying there only hides them.
+_FATAL_IMAGE_CODES = {
+    "IMAGE_NOT_FOUND",
+    "IMAGE_UNAUTHORIZED",
+    "IMAGE_PLATFORM_UNSUPPORTED",
+    "IMAGE_REGISTRY_AUTH_FAILED",
+    "IMAGE_REGISTRY_CREDENTIAL_AMBIGUOUS",
+    "IMAGE_REGISTRY_CREDENTIAL_MISSING",
+}
+# What to do about them in Harbor's terms.
+_IMAGE_HINTS = {
+    "IMAGE_REGISTRY_CREDENTIAL_MISSING": "If the image is private, add a login for its registry "
+    "with `luxor registry credential add`.",
+    "IMAGE_REGISTRY_AUTH_FAILED": "Replace the login with `luxor registry credential update`.",
+    "IMAGE_REGISTRY_CREDENTIAL_AMBIGUOUS": "Pass --ek registry_credential=ID with an ID from "
+    "`luxor registry credential list`.",
+}
+# Workspace limits on prepared images; Docker in the VM doesn't count toward them.
+_IMAGE_LIMIT_CODES = ("IMAGE_TEMPLATE_LIMIT_REACHED", "STORAGE_LIMIT_REACHED")
+
+
+_reported_fallbacks: set[str] = set()
+
+
+class ImagePullError(RuntimeError):
+    """Docker in the VM couldn't pull the task's image."""
+
+
+class Runtime(StrEnum):
+    """How a task's container runs on the VM."""
+
+    AUTO = "auto"
+    NATIVE = "native"
+    DOCKER = "docker"
+
+
+def _docker_can_run(exc: Exception) -> bool:
+    """Whether a failed native start is worth repeating with Docker in the VM."""
+    match exc:
+        case ContainerImageError():
+            return exc.code not in _FATAL_IMAGE_CODES
+        case QuotaExceededError():
+            return any(code in str(exc) for code in _IMAGE_LIMIT_CODES)
+        case _:
+            return isinstance(
+                exc,
+                NativeUnsupportedError
+                | TemplateBuildFailedError
+                | CapabilityUnavailableError
+                | UnavailableError,
+            )
+
+
+def _frees_up(exc: Exception) -> bool:
+    """Whether a refused create works once other sandboxes end or time passes."""
+    return isinstance(exc, RateLimitedError | CapacityUnavailableError) or (
+        isinstance(exc, QuotaExceededError) and "concurrent" in str(exc).lower()
+    )
+
+
+def _boot_failure(image: str, exc: Exception) -> str:
+    # The server words this one for its API.
+    reason = str(exc).replace("; set container_image.credential_id", "")
+    message = f"Luxor can't boot {image} directly: {reason}"
+    if hint := _IMAGE_HINTS.get(getattr(exc, "code", "")):
+        message += f". {hint}"
+    if (log := build_log_tail(exc)) and log not in reason:
+        message += f"\n{log}"
+    return message
+
+
 def _session_name(session_id: str) -> str:
     name = re.sub(r"[^a-z0-9-]+", "-", session_id.lower()).strip("-")
     return name[:63].rstrip("-") or "harbor"
@@ -150,12 +257,18 @@ def _image_tag(environment_name: str) -> str:
 
 
 class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
-    """Runs a Harbor task's container (or Compose stack) under Docker inside a Luxor VM.
+    """Runs a Harbor task on a Luxor VM, booted from the task's image where possible.
 
     Environment kwargs (``--ek key=value``):
 
-    - ``image`` / ``snapshot_id``: start the VM from a Luxor image or snapshot
-      instead of the default base. ``luxor-harbor prepare`` builds a snapshot
+    - ``runtime``: ``auto`` (default) boots the task's image as the VM when Luxor
+      has it prepared, and otherwise runs it with Docker in the VM while Luxor
+      prepares it for later trials. ``native`` waits for the preparation and
+      never uses Docker; ``docker`` always does.
+    - ``registry_credential``: ID of the workspace registry credential to pull a
+      private ``docker_image`` with, when the workspace has several for its registry.
+    - ``image`` / ``snapshot_id``: start the VM that runs Docker from a Luxor
+      image or snapshot instead of the default base. ``luxor-harbor prepare`` builds a snapshot
       with Docker installed; ``LUXOR_HARBOR_SNAPSHOT_ID`` sets it by default.
     - ``disk_size_gb``: VM disk; defaults to the task's storage plus room for
       image layers.
@@ -167,6 +280,8 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
     def __init__(
         self,
         *args: Any,
+        runtime: str = Runtime.AUTO,
+        registry_credential: str | None = None,
         image: str | None = None,
         snapshot_id: str | None = None,
         disk_size_gb: int | None = None,
@@ -176,8 +291,25 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         phase_network_policies: Sequence[NetworkPolicy] = (),
         **kwargs: Any,
     ):
+        self._reject_unknown_options(kwargs)
         if image and snapshot_id:
             raise ValueError("Pass at most one of image and snapshot_id.")
+        try:
+            self._runtime = Runtime(runtime)
+        except ValueError:
+            raise ValueError(f"runtime={runtime!r} is not one of {', '.join(Runtime)}.") from None
+        if registry_credential and self._runtime is Runtime.DOCKER:
+            raise ValueError("registry_credential needs runtime=auto or runtime=native.")
+        if registry_credential:
+            try:
+                UUID(registry_credential)
+            except ValueError:
+                raise ValueError(
+                    f"registry_credential={registry_credential!r} is not a credential ID. "
+                    "`luxor registry credential list` shows them."
+                ) from None
+        self._registry_credential = registry_credential
+        self._custom_vm = bool(image or snapshot_id)
         if not image and not snapshot_id:
             snapshot_id = os.environ.get(SNAPSHOT_ENV_VAR) or None
         self._luxor_image = image
@@ -187,6 +319,10 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         self._base_url = base_url
         self._sandbox: AsyncSandbox | None = None
         self._harbor_dir: str | None = None
+        self._native: NativeContainer | None = None
+        self._native: NativeContainer | None = None
+        self._image_preparing = False
+        self._start_deadline = math.inf
         # Kept before super().__init__, which validates them against capabilities.
         self._requested_policies = [network_policy or NetworkPolicy(), *phase_network_policies]
         super().__init__(
@@ -196,6 +332,24 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             **kwargs,
         )
         self._compose = _LuxorCompose(self) if self._uses_compose else None
+        if self._runtime is Runtime.NATIVE and (blocker := self._native_blocker()):
+            raise ValueError(f"runtime=native can't run this task: {blocker}.")
+
+    @classmethod
+    def _reject_unknown_options(cls, kwargs: dict[str, Any]) -> None:
+        # Harbor's own arguments also arrive as kwargs; its base class ignores the rest.
+        harbor = {*inspect.signature(BaseEnvironment.__init__).parameters}
+        unknown = sorted(kwargs.keys() - harbor - {"suppress_override_warnings"})
+        if not unknown:
+            return
+        parameters = inspect.signature(cls.__init__).parameters.values()
+        options = [p.name for p in parameters if p.kind is p.KEYWORD_ONLY and p.name not in harbor]
+        guess = difflib.get_close_matches(unknown[0], options, n=1)
+        raise ValueError(
+            f"Unknown option {unknown[0]!r}."
+            + (f" Did you mean {guess[0]!r}?" if guess else "")
+            + f" Luxor's options are {', '.join(options)}."
+        )
 
     @staticmethod
     @override
@@ -216,8 +370,11 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
     @property
     @override
     def capabilities(self) -> EnvironmentCapabilities:
-        # An always-public Compose stack starts without the sidecar, so it can't restrict later.
-        restrictable = self._egress_sidecar or not self._uses_compose
+        # An always-public Compose stack starts without the sidecar, and a VM booted
+        # from the task's image has no container to restrict, so neither can later.
+        restrictable = self._egress_sidecar or not (
+            self._uses_compose or self._native_blocker() is None
+        )
         return EnvironmentCapabilities(
             disable_internet=restrictable,
             dynamic_network_policy=restrictable,
@@ -252,6 +409,24 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             docker_image=self.task_env_config.docker_image,
         )
 
+    def _native_blocker(self) -> str | None:
+        """Why the task's image can't be the VM itself, or None if it can."""
+        if self._runtime is Runtime.DOCKER:
+            return "runtime=docker"
+        if self._uses_compose:
+            return "Docker Compose tasks run several containers"
+        if any(p.network_mode != NetworkMode.PUBLIC for p in self._requested_policies):
+            return "network_mode no-network and allowlist are enforced around a container"
+        if self._custom_vm:
+            return "image and snapshot_id choose a VM to run Docker in"
+        if self._runtime is Runtime.AUTO and self._uses_reserved_port:
+            return "it seems to run an SSH server, and Luxor's own holds port 22 outside Docker"
+        return None
+
+    @cached_property
+    def _uses_reserved_port(self) -> bool:
+        return uses_reserved_port(self.environment_dir)
+
     # ── Resources ────────────────────────────────────────────────────────
 
     def _vm_cpus(self) -> int:
@@ -269,12 +444,14 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             )
         return max(memory_mb, VM_MIN_MEMORY_MB)
 
-    def _vm_disk_gb(self) -> int:
+    def _vm_disk_gb(self, *, native: bool = False) -> int:
+        storage_mb = self._effective_storage_mb
+        task_gb = math.ceil(storage_mb / 1024) if storage_mb else 0
         if self._disk_size_gb_override is not None:
             disk_gb = int(self._disk_size_gb_override)
+        elif native:
+            disk_gb = (task_gb or NATIVE_DEFAULT_STORAGE_GB) + NATIVE_IMAGE_HEADROOM_GB
         else:
-            storage_mb = self._effective_storage_mb
-            task_gb = math.ceil(storage_mb / 1024) if storage_mb else 0
             disk_gb = max(DEFAULT_DISK_GB, task_gb + IMAGE_DISK_HEADROOM_GB)
         if disk_gb > VM_MAX_DISK_GB:
             raise ValueError(
@@ -286,6 +463,133 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
 
     @override
     async def start(self, force_build: bool) -> None:
+        budget = self.task_env_config.build_timeout_sec - START_MARGIN_SEC
+        self._start_deadline = asyncio.get_running_loop().time() + budget
+        if not await self._start_native(force_build):
+            try:
+                await self._start_docker(force_build)
+            except ImagePullError as exc:
+                # Luxor may still get the image: it uses the workspace's registry credentials.
+                if not self._image_preparing:
+                    raise
+                self.logger.warning(f"{exc}. Waiting for Luxor to prepare the image instead.")
+                await self._discard_sandbox()
+                if not await self._start_native(force_build, wait=True):
+                    raise
+
+        if self.task_env_config.workdir:
+            # cwd="/" because exec would otherwise chdir into the missing workdir.
+            await self.exec(
+                self._ensure_dirs_command([self.task_env_config.workdir], chmod=False), cwd="/"
+            )
+        await self.ensure_dirs(self._mount_targets(writable_only=True))
+        await self._upload_environment_dir_after_start()
+
+    async def _start_native(self, force_build: bool, *, wait: bool = False) -> bool:
+        """Boot the task's image as the VM. False means the task needs Docker instead."""
+        prebuilt = should_use_prebuilt_docker_image(
+            self.environment_dir,
+            docker_image=self.task_env_config.docker_image,
+            force_build=force_build,
+        )
+        blocker = self._native_blocker()
+        if not blocker and force_build and not prebuilt:
+            blocker = "a forced build of its Dockerfile runs in Docker"
+        if blocker:
+            if self._runtime is Runtime.NATIVE:
+                raise ValueError(f"runtime=native can't run this task: {blocker}.")
+            if self._runtime is Runtime.AUTO:
+                self.logger.info(f"Running this task in Docker: {blocker}")
+            return False
+        if self._uses_reserved_port:
+            self.logger.warning(
+                "This task seems to run an SSH server, but Luxor's own holds port 22 when the "
+                "image is the VM. Use --ek runtime=auto to run it in Docker."
+            )
+
+        image = self.task_env_config.docker_image if prebuilt else None
+        label = image or f"the Dockerfile of {self.environment_name}"
+        # A chosen credential means Docker in the VM couldn't pull the image meanwhile.
+        wait = wait or self._runtime is Runtime.NATIVE or self._registry_credential is not None
+        self._image_preparing = False
+        try:
+            await self._boot_image(image, label, wait=wait)
+            return True
+        except ContainerImageNotReadyError as exc:
+            self._image_preparing = True
+            self.logger.debug(f"{label} is prepared by template build {exc.build_id}")
+            self.logger.info(
+                f"Luxor is preparing {label} to boot directly; running this trial in Docker "
+                "meanwhile. Pass --ek runtime=native to wait for it instead."
+            )
+        except (SandboxError, NativeUnsupportedError, TimeoutError) as exc:
+            await self._discard_sandbox()
+            message = _boot_failure(label, exc)
+            if not _docker_can_run(exc):
+                if isinstance(exc, TemplateBuildFailedError):
+                    raise SandboxBuildFailedError(message) from exc
+                raise
+            if self._runtime is Runtime.NATIVE:
+                raise SandboxBuildFailedError(
+                    f"{message}\nPass --ek runtime=auto to run it in Docker instead."
+                ) from exc
+            # A workspace limit is the same for every trial of a job; warn about it once.
+            level = logging.INFO if str(exc) in _reported_fallbacks else logging.WARNING
+            _reported_fallbacks.add(str(exc))
+            self.logger.log(level, f"{message}. Running it in Docker")
+        return False
+
+    async def _boot_image(self, image: str | None, label: str, *, wait: bool) -> None:
+        """Boot *image*, or the template of the task's Dockerfile."""
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        while True:
+            try:
+                if image:
+                    await self._create_sandbox(container_image=image)
+                else:
+                    await self._create_from_dockerfile()
+                break
+            except ContainerImageNotReadyError as exc:
+                if not wait:
+                    raise
+                await self._wait_for_image(label, exc.build_id)
+        native = NativeContainer(
+            self._require_sandbox(), self._host_exec, transfer_timeout_sec=TRANSFER_TIMEOUT_SEC
+        )
+        await native.start(self._merge_env(None))
+        self._native = native
+        self.logger.info(f"Booted {label} directly in {loop.time() - started:.1f}s")
+
+    async def _create_from_dockerfile(self) -> None:
+        size = (self._vm_cpus(), self._vm_memory_mb(), self._vm_disk_gb(native=True))
+        name = template_name(self.environment_name, self.environment_dir, size)
+        try:
+            await self._create_sandbox(template=name)
+        except RegistryImageNotFoundError:
+            try:
+                async with AsyncClient(**self._endpoint_kwargs()) as client:
+                    await start_build(client, name, self.environment_dir, size)
+            except (ContainerImageNotReadyError, TemplateBuildFailedError, QuotaExceededError):
+                raise
+            except SandboxError as exc:  # Docker in the VM doesn't need templates.
+                raise NativeUnsupportedError(f"starting its build failed: {exc}") from exc
+            await self._create_sandbox(template=name)
+
+    async def _wait_for_image(self, label: str, build_id: str) -> None:
+        self.logger.info(f"Waiting for Luxor to prepare {label}; later trials reuse it")
+        timeout_sec = max(self._start_deadline - asyncio.get_running_loop().time(), 0)
+        async with AsyncClient(**self._endpoint_kwargs()) as client:
+            try:
+                await client.templates.wait_build(build_id, timeout=timeout_sec)
+            except TimeoutError:
+                raise TimeoutError(
+                    f"Luxor is still preparing {label} and build_timeout_sec="
+                    f"{self.task_env_config.build_timeout_sec:g} is nearly over. It keeps going, "
+                    "so a later trial can use the image; runtime=auto uses Docker meanwhile."
+                ) from None
+
+    async def _start_docker(self, force_build: bool) -> None:
         await self._create_sandbox()
         result = await self._host_shell(
             f'd="$HOME/{HARBOR_DIR_NAME}" && mkdir -p "$d/xfer" "$d/build" && printf %s "$d"',
@@ -303,24 +607,16 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
 
         if self._compose is not None:
             await self._compose.start(force_build)
+            return
+        docker_image = self.task_env_config.docker_image
+        if docker_image and should_use_prebuilt_docker_image(
+            self.environment_dir, docker_image=docker_image, force_build=force_build
+        ):
+            await self._pull_image(docker_image)
+            image = docker_image
         else:
-            docker_image = self.task_env_config.docker_image
-            if docker_image and should_use_prebuilt_docker_image(
-                self.environment_dir, docker_image=docker_image, force_build=force_build
-            ):
-                await self._pull_image(docker_image)
-                image = docker_image
-            else:
-                image = await self._build_image()
-            await self._run_container(image)
-
-        if self.task_env_config.workdir:
-            # cwd="/" because exec would otherwise chdir into the missing workdir.
-            await self.exec(
-                self._ensure_dirs_command([self.task_env_config.workdir], chmod=False), cwd="/"
-            )
-        await self.ensure_dirs(self._mount_targets(writable_only=True))
-        await self._upload_environment_dir_after_start()
+            image = await self._build_image()
+        await self._run_container(image)
 
     @override
     async def stop(self, delete: bool) -> None:
@@ -333,36 +629,53 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                 f"it terminates after max_duration_sec={self._max_duration_sec}."
             )
             return
+        await self._discard_sandbox()
+
+    async def _discard_sandbox(self) -> None:
+        sandbox, self._sandbox, self._native = self._sandbox, None, None
+        if sandbox is None:
+            return
         try:
             await sandbox.close_if_open()
         except Exception as exc:
             self.logger.warning(f"Failed to terminate Luxor session {sandbox.id}: {exc}")
-        finally:
-            self._sandbox = None
 
-    async def _create_sandbox(self) -> None:
+    def _endpoint_kwargs(self) -> dict[str, str]:
+        return {"base_url": self._base_url} if self._base_url else {}
+
+    async def _create_sandbox(
+        self, *, container_image: str | None = None, template: str | None = None
+    ) -> None:
+        native = container_image is not None or template is not None
         create_kwargs: dict[str, Any] = {
             "name": _session_name(self.session_id),
             "cpu_cores": self._vm_cpus(),
             "memory_mb": self._vm_memory_mb(),
-            "disk_size_gb": self._vm_disk_gb(),
+            "disk_size_gb": self._vm_disk_gb(native=native),
             "max_duration": self._max_duration_sec,
             "metadata": {
                 "harbor_session_id": self.session_id,
                 "harbor_environment": self.environment_name,
+                "harbor_runtime": Runtime.NATIVE if native else Runtime.DOCKER,
             },
             "tags": ["harbor"],
             "wait": False,
+            **self._endpoint_kwargs(),
         }
-        if self._luxor_image:
+        if container_image:
+            # fail_if_not_ready keeps the create short; _wait_for_image does the waiting.
+            create_kwargs["container_image"] = CreateContainerImage(
+                container_image, credential=self._registry_credential, fail_if_not_ready=True
+            )
+        elif template:
+            create_kwargs["image"] = template
+        elif self._luxor_image:
             create_kwargs["image"] = self._luxor_image
-        if self._snapshot_id:
+        elif self._snapshot_id:
             create_kwargs["snapshot_id"] = self._snapshot_id
-        if self._base_url:
-            create_kwargs["base_url"] = self._base_url
 
         # A cancelled trial still runs stop(); keep the handle so it can terminate the VM.
-        create_task = asyncio.create_task(AsyncSandbox.create(**create_kwargs))
+        create_task = asyncio.create_task(self._create_when_there_is_room(create_kwargs))
         try:
             self._sandbox = await asyncio.shield(create_task)
         except asyncio.CancelledError:
@@ -372,7 +685,29 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                 create_task.cancel()
             raise
         self.logger.debug(f"Created Luxor session {self._sandbox.id}")
-        await self._sandbox.wait_ready(timeout=READY_TIMEOUT_SEC)
+        if not native or self._runtime is Runtime.NATIVE:
+            await self._sandbox.wait_ready(timeout=READY_TIMEOUT_SEC)
+            return
+        try:
+            await self._sandbox.wait_ready(timeout=NATIVE_READY_TIMEOUT_SEC)
+        except (SandboxError, TimeoutError) as exc:
+            raise NativeUnsupportedError(f"the VM did not become ready: {exc}") from exc
+
+    async def _create_when_there_is_room(self, create_kwargs: dict[str, Any]) -> AsyncSandbox:
+        """Create the sandbox, waiting out a full workspace like other Harbor providers."""
+        loop = asyncio.get_running_loop()
+        for attempt in itertools.count(1):
+            try:
+                return await AsyncSandbox.create(**create_kwargs)
+            except SandboxError as exc:
+                # Jittered, so waiting trials don't retry in lockstep.
+                delay = random.uniform(1, min(2**attempt, MAX_CREATE_RETRY_WAIT_SEC))
+                if not _frees_up(exc) or loop.time() + delay >= self._start_deadline:
+                    raise
+                if attempt == 1:
+                    self.logger.info(f"Waiting for room to start a Luxor VM: {exc}")
+                await asyncio.sleep(delay)
+        raise AssertionError("unreachable")
 
     async def _pull_image(self, image: str) -> None:
         result = await self._host_exec(
@@ -380,7 +715,7 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             timeout_sec=round(self.task_env_config.build_timeout_sec),
         )
         if result.return_code != 0:
-            raise RuntimeError(f"docker pull {image} failed: {_tail(result)}")
+            raise ImagePullError(f"docker pull {image} failed: {_tail(result).strip()}")
 
     async def _build_image(self) -> str:
         tag = _image_tag(self.environment_name)
@@ -512,6 +847,14 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                 timeout_sec=timeout_sec,
                 user=self._resolve_user(user),
             )
+        if self._native is not None:
+            return await self._native.exec(
+                command,
+                cwd=cwd or self.task_env_config.workdir,
+                env=self._merge_env(env),
+                timeout_sec=timeout_sec,
+                user=self._resolve_user(user),
+            )
         argv = ["docker", "exec"]
         if workdir := cwd or self.task_env_config.workdir:
             argv += ["-w", workdir]
@@ -521,6 +864,36 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             argv += ["-u", str(resolved_user)]
         argv += [CONTAINER, "bash", "-c", command]
         return await self._host_exec(argv, timeout_sec=timeout_sec)
+
+    @override
+    async def attach(self) -> None:
+        sandbox = self._require_sandbox()
+        if shutil.which("luxor") is None:
+            raise RuntimeError(
+                "Attaching needs the luxor CLI: https://luxor.ai/docs/sandbox/cli. "
+                f"The session is {sandbox.id}."
+            )
+        if self._native is not None:
+            workdir = self.task_env_config.workdir or self._native.workdir
+            command = f"cd {shlex.quote(workdir)}; exec bash"
+        else:
+            container = CONTAINER
+            if self._compose is not None:
+                container = (
+                    "$(sudo docker ps -qf label=com.docker.compose.project="
+                    f"{COMPOSE_PROJECT_NAME} -f label=com.docker.compose.service="
+                    f"{MAIN_SERVICE_NAME})"
+                )
+            workdir = self.task_env_config.workdir
+            flags = f"-it -w {shlex.quote(workdir)}" if workdir else "-it"
+            command = f"exec sudo docker exec {flags} {container} bash"
+        # Printed, since Harbor doesn't show log messages here.
+        print(
+            f"Attaching to Luxor session {sandbox.id}. It keeps running after you leave; "
+            f"end it with: luxor sandbox terminate {sandbox.id}",
+            flush=True,
+        )
+        os.execvp("luxor", ["luxor", "sandbox", "ssh", sandbox.id, "--", "-t", command])
 
     def _require_sandbox(self) -> AsyncSandbox:
         if self._sandbox is None:
@@ -555,13 +928,16 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         timeout_sec: int | None = None,
         privileged: bool = True,
         env: dict[str, str] | None = None,
+        **options: Any,
     ) -> ExecResult:
         """Run argv on the VM itself (root by default, for Docker access)."""
         sandbox = self._require_sandbox()
         # Luxor applies a 30s default when no timeout is passed; Harbor's None means unbounded.
         budget = timeout_sec or self._max_duration_sec
         try:
-            result = await sandbox.exec(*argv, timeout=budget, privileged=privileged, env=env)
+            result = await sandbox.exec(
+                *argv, timeout=budget, privileged=privileged, env=env, **options
+            )
         except CommandTimeoutError as exc:
             raise RuntimeError(f"Command timed out after {budget} seconds") from exc
         if result.timed_out:
@@ -608,11 +984,15 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         if self._compose is not None:
             await self._compose.upload_file(source_path, target_path)
             return
+        if self._native is not None:
+            await self._native.upload_file(source_path, target_path)
+            return
         staged = self._staging_path()
         await self._require_sandbox().fs.upload(source_path, staged)
         parent = posixpath.dirname(target_path) or "/"
         await self._host_shell(
-            f"docker exec {CONTAINER} mkdir -p {shlex.quote(parent)} "
+            f"chmod {_file_mode(source_path)} {shlex.quote(staged)} "
+            f"&& docker exec {CONTAINER} mkdir -p {shlex.quote(parent)} "
             f"&& docker cp {shlex.quote(staged)} {CONTAINER}:{shlex.quote(target_path)}; "
             f"rc=$?; rm -f {shlex.quote(staged)}; exit $rc",
             timeout_sec=TRANSFER_TIMEOUT_SEC,
@@ -623,6 +1003,9 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
     async def upload_dir(self, source_dir: Path | str, target_dir: str) -> None:
         if self._compose is not None:
             await self._compose.upload_dir(source_dir, target_dir)
+            return
+        if self._native is not None:
+            await self._native.upload_dir(source_dir, target_dir)
             return
         staged = await self._stage_dir_archive(source_dir)
         await self._host_shell(
@@ -637,6 +1020,9 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
     async def download_file(self, source_path: str, target_path: Path | str) -> None:
         if self._compose is not None:
             await self._compose.download_file(source_path, target_path)
+            return
+        if self._native is not None:
+            await self._native.download_file(source_path, target_path)
             return
         staged = self._staging_path()
         await self._host_shell(
@@ -655,6 +1041,9 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
     async def download_dir(self, source_dir: str, target_dir: Path | str) -> None:
         if self._compose is not None:
             await self._compose.download_dir(source_dir, target_dir)
+            return
+        if self._native is not None:
+            await self._native.download_dir(source_dir, target_dir)
             return
         staged = self._staging_path(".tar")
         source = source_dir.rstrip("/") or "/"
@@ -731,7 +1120,8 @@ class _LuxorCompose(DinDComposeOps):
         await self._env._require_sandbox().fs.upload(source_path, staged)
         parent = posixpath.dirname(host_path) or "/"
         await self._env._host_shell(
-            f"mkdir -p {shlex.quote(parent)} "
+            f"chmod {_file_mode(source_path)} {shlex.quote(staged)} "
+            f"&& mkdir -p {shlex.quote(parent)} "
             f"&& mv -f {shlex.quote(staged)} {shlex.quote(host_path)}",
             timeout_sec=TRANSFER_TIMEOUT_SEC,
             check=True,
@@ -929,6 +1319,11 @@ class _LuxorCompose(DinDComposeOps):
         )
         if result.return_code != 0:
             raise RuntimeError(f"Failed to apply network policy: {_tail(result)}")
+
+
+def _file_mode(path: Path | str) -> str:
+    """The permission bits, which Luxor's file API doesn't carry over."""
+    return f"{Path(path).stat().st_mode & 0o777:o}"
 
 
 def _tail(result: ExecResult, limit: int = 2000) -> str:
