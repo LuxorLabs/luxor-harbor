@@ -1,13 +1,13 @@
 [project]
 name = "luxor-harbor"
-version = "0.3.0"
+version = "0.4.0"
 description = "Run Harbor agent evaluations on Luxor Sandbox VMs"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"
 dependencies = [
     "harbor>=0.25.0,<0.26",
-    "tenki[async]>=1.5.3,<2",
+    "tenki[async]>=1.14.1,<2",
 ]
 
 [dependency-groups]
