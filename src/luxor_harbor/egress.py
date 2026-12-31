@@ -198,10 +198,12 @@ def policy_command(policy: NetworkPolicy) -> list[str]:
     match policy.network_mode:
         case NetworkMode.PUBLIC:
             return ["network-policy", "allow-all"]
-        case NetworkMode.NO_NETWORK:
-            return ["network-policy", "deny-all"]
-        case NetworkMode.ALLOWLIST:
+        case NetworkMode.ALLOWLIST if policy.allowed_hosts:
             return ["network-policy", "allow", *allowed_hosts(policy)]
+        case NetworkMode.NO_NETWORK | NetworkMode.ALLOWLIST:
+            # Harbor 0.32's gost can keep the previous list when it reloads an empty
+            # file. Loopback is already local, and makes the replacement nonempty.
+            return ["network-policy", "allow", "127.0.0.1/32"]
     raise ValueError(f"Invalid network mode: {policy.network_mode}")
 
 

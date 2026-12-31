@@ -757,7 +757,7 @@ async def test_compose_no_network_and_public_switch_through_the_sidecar(tmp_path
     await env.set_network_policy(no_network)
     assert [compose_subcommand(argv) for argv in sandbox.argvs()[-2:]] == [
         ["exec", "-T", "harbor-docker-egress-control-sidecar", "network-policy", "allow-all"],
-        ["exec", "-T", "harbor-docker-egress-control-sidecar", "network-policy", "deny-all"],
+        ["exec", "-T", SIDECAR, "network-policy", "allow", "127.0.0.1/32"],
     ]
 
 
@@ -884,7 +884,8 @@ async def test_failed_kernel_probe_stops_before_the_task_runs(tmp_path, monkeypa
     ("policy", "command"),
     [
         (PUBLIC, ["allow-all"]),
-        (NO_NETWORK, ["deny-all"]),
+        (NO_NETWORK, ["allow", "127.0.0.1/32"]),
+        (allowlist(), ["allow", "127.0.0.1/32"]),
         (allowlist("pypi.org", "*.github.com", "1.1.1.1"),
          ["allow", "pypi.org", "*.github.com", "1.1.1.1"]),
     ],
@@ -1256,7 +1257,8 @@ async def test_compose_allowlist_from_public_probes_the_kernel(tmp_path):
     ("policy", "command"),
     [
         (PUBLIC, ["allow-all"]),
-        (NO_NETWORK, ["deny-all"]),
+        (NO_NETWORK, ["allow", "127.0.0.1/32"]),
+        (allowlist(), ["allow", "127.0.0.1/32"]),
         (allowlist("pypi.org", "*.github.com"), ["allow", "pypi.org", "*.github.com"]),
     ],
 )
