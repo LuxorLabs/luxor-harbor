@@ -6,8 +6,8 @@ readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"
 dependencies = [
-    "harbor>=0.25.0,<0.26",
-    "tenki[async]>=1.14.1,<2",
+    "harbor>=0.32.0,<0.33",
+    "luxor-ai[async]>=1.15.0,<2",
 ]
 
 [dependency-groups]

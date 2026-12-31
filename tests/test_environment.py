@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 from harbor.environments.base import ServiceOperationsUnsupportedError
+from harbor.environments.factory import EnvironmentFactory
 from harbor.models.task.config import EnvironmentConfig, NetworkMode, NetworkPolicy
 from harbor.models.trial.paths import TrialPaths
 
@@ -178,26 +179,41 @@ def clear_auth_env(monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
+def run_preflight():
+    EnvironmentFactory.run_preflight(
+        type=None, import_path="luxor_harbor:LuxorEnvironment", kwargs={"runtime": "native"}
+    )
+
+
+def test_preflight_validates_options_before_checking_credentials(monkeypatch):
+    clear_auth_env(monkeypatch)
+    parsed = []
+    monkeypatch.setattr(LuxorEnvironment, "parse_options", parsed.append)
+    with pytest.raises(SystemExit, match=PREFLIGHT_ERROR):
+        run_preflight()
+    assert parsed == [{"runtime": "native"}]
+
+
 def test_preflight_requires_api_key(monkeypatch):
     clear_auth_env(monkeypatch)
     with pytest.raises(SystemExit, match=PREFLIGHT_ERROR):
-        LuxorEnvironment.preflight()
+        run_preflight()
     monkeypatch.setenv("LUXOR_API_KEY", "lx_test")
-    LuxorEnvironment.preflight()
+    run_preflight()
 
 
 def test_preflight_rejects_unprefixed_luxor_api_key(monkeypatch):
     clear_auth_env(monkeypatch)
     monkeypatch.setenv("LUXOR_API_KEY", "not-a-sandbox-key")
     with pytest.raises(SystemExit, match=PREFLIGHT_ERROR):
-        LuxorEnvironment.preflight()
+        run_preflight()
 
 
 @pytest.mark.parametrize("var", ["LUXOR_API_KEY", "LUXOR_AUTH_TOKEN"])
 def test_preflight_accepts_luxor_credentials(monkeypatch, var):
     clear_auth_env(monkeypatch)
     monkeypatch.setenv(var, "lx_test")
-    LuxorEnvironment.preflight()
+    run_preflight()
 
 
 @pytest.mark.parametrize("var", ["TENKI_API_KEY", "TENKI_AUTH_TOKEN"])
@@ -206,7 +222,7 @@ def test_legacy_credential_variables_are_ignored(monkeypatch, var):
     monkeypatch.setenv(var, "tk_legacy")
     assert luxor_env._env_credential() is None
     with pytest.raises(SystemExit, match=PREFLIGHT_ERROR):
-        LuxorEnvironment.preflight()
+        run_preflight()
 
 
 def test_credential_precedence(monkeypatch):
@@ -222,7 +238,7 @@ def test_luxor_api_key_with_known_prefix_is_used(monkeypatch, value):
     clear_auth_env(monkeypatch)
     monkeypatch.setenv("LUXOR_API_KEY", value)
     assert luxor_env._env_credential() == value.strip()
-    LuxorEnvironment.preflight()
+    run_preflight()
 
 
 @pytest.mark.parametrize("value", ["pool-key-123", "   "])
@@ -230,7 +246,7 @@ def test_unprefixed_luxor_api_key_alone_is_missing(monkeypatch, value):
     clear_auth_env(monkeypatch)
     monkeypatch.setenv("LUXOR_API_KEY", value)
     with pytest.raises(SystemExit, match=PREFLIGHT_ERROR):
-        LuxorEnvironment.preflight()
+        run_preflight()
 
 
 @pytest.mark.parametrize("var", ["LUXOR_AUTH_TOKEN", "LUXOR_API_KEY"])
@@ -239,7 +255,7 @@ def test_whitespace_only_credential_is_missing(monkeypatch, var):
     monkeypatch.setenv(var, "  \n")
     assert luxor_env._env_credential() is None
     with pytest.raises(SystemExit, match=PREFLIGHT_ERROR):
-        LuxorEnvironment.preflight()
+        run_preflight()
 
 
 def test_whitespace_only_credential_falls_through(monkeypatch):
@@ -271,7 +287,7 @@ async def test_prebuilt_image_is_pulled_not_built(tmp_path):
     assert run[-4:] == ["alexgshaw/task:1", "sh", "-c", "sleep infinity"]
     assert FakeSandbox.create_kwargs["cpu_cores"] == 1
     assert FakeSandbox.create_kwargs["memory_mb"] == 2048
-    assert FakeSandbox.create_kwargs["tags"] == ["harbor"]
+    assert FakeSandbox.create_kwargs["tags"][0] == "harbor"
     assert FakeSandbox.create_kwargs["name"] == "my-task-abc123-env"
 
 
@@ -741,7 +757,7 @@ async def test_compose_no_network_and_public_switch_through_the_sidecar(tmp_path
     await env.set_network_policy(no_network)
     assert [compose_subcommand(argv) for argv in sandbox.argvs()[-2:]] == [
         ["exec", "-T", "harbor-docker-egress-control-sidecar", "network-policy", "allow-all"],
-        ["exec", "-T", "harbor-docker-egress-control-sidecar", "network-policy", "deny-all"],
+        ["exec", "-T", SIDECAR, "network-policy", "allow", "127.0.0.1/32"],
     ]
 
 
@@ -818,7 +834,7 @@ async def test_allowlist_starts_main_behind_the_egress_sidecar(tmp_path):
     ]  # fmt: skip
     assert main == [
         "docker", "run", "-d", "--name", "main",
-        "--network", "container:harbor-docker-egress-control-sidecar",
+        "--network", "container:harbor-docker-egress-control-sidecar", "--cap-drop", "NET_RAW",
         "hb__my-task", "sh", "-c", "sleep infinity",
     ]  # fmt: skip
     argvs = sandbox.argvs()
@@ -868,7 +884,8 @@ async def test_failed_kernel_probe_stops_before_the_task_runs(tmp_path, monkeypa
     ("policy", "command"),
     [
         (PUBLIC, ["allow-all"]),
-        (NO_NETWORK, ["deny-all"]),
+        (NO_NETWORK, ["allow", "127.0.0.1/32"]),
+        (allowlist(), ["allow", "127.0.0.1/32"]),
         (allowlist("pypi.org", "*.github.com", "1.1.1.1"),
          ["allow", "pypi.org", "*.github.com", "1.1.1.1"]),
     ],
@@ -1130,8 +1147,14 @@ async def test_compose_allowlist_routes_services_without_own_networking(tmp_path
     routed = {
         "network_mode": f"service:{SIDECAR}",
         "depends_on": {SIDECAR: {"condition": "service_healthy"}},
+        "cap_drop": ["NET_RAW"],
     }
-    assert override == {"services": {"main": routed, "api": routed, "extra_svc": routed}}
+    assert override["services"] == {
+        "main": routed,
+        "api": routed,
+        "extra_svc": routed,
+        SIDECAR: {"environment": {"EGRESS_CONTROL_INTERNAL_HOSTS": "db tool late"}},
+    }
 
 
 @pytest.mark.parametrize(
@@ -1152,16 +1175,16 @@ def test_sidecar_is_required_like_harbor_docker_for_compose(mode, compose, expec
 
 
 def test_controlled_services_follow_harbor(tmp_path):
-    assert egress.controlled_services([]) == ["main"]
+    assert list(egress.service_overrides([])) == ["main"]
     own = tmp_path / "own.yaml"
     own.write_text("services:\n  main:\n    network_mode: host\n  helper:\n    networks: [a]\n")
-    assert egress.controlled_services([own]) == []
+    assert list(egress.service_overrides([own])) == []
     odd = tmp_path / "odd.yaml"
     odd.write_text(f"services:\n  {SIDECAR}:\n    image: x\n  helper: null\n")
-    assert egress.controlled_services([odd]) == ["helper", "main"]
+    assert list(egress.service_overrides([odd])) == ["helper", "main"]
     empty = tmp_path / "empty.yaml"
     empty.write_text("")
-    assert egress.controlled_services([empty]) == ["main"]
+    assert list(egress.service_overrides([empty])) == ["main"]
 
 
 async def test_compose_allowlist_without_routed_services_skips_the_override(tmp_path, monkeypatch):
@@ -1234,7 +1257,8 @@ async def test_compose_allowlist_from_public_probes_the_kernel(tmp_path):
     ("policy", "command"),
     [
         (PUBLIC, ["allow-all"]),
-        (NO_NETWORK, ["deny-all"]),
+        (NO_NETWORK, ["allow", "127.0.0.1/32"]),
+        (allowlist(), ["allow", "127.0.0.1/32"]),
         (allowlist("pypi.org", "*.github.com"), ["allow", "pypi.org", "*.github.com"]),
     ],
 )

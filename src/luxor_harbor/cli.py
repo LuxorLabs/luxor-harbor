@@ -5,11 +5,16 @@ from __future__ import annotations
 import argparse
 import asyncio
 
-from luxor_ai import AsyncClient, AsyncSandbox, SandboxError
+from luxor_ai import AsyncClient, SandboxError
 
 from luxor_harbor import egress
 from luxor_harbor.dockerfile import TEMPLATE_PREFIX, TEMPLATE_TAG
-from luxor_harbor.environment import DOCKER_BOOTSTRAP, SNAPSHOT_ENV_VAR
+from luxor_harbor.environment import (
+    DOCKER_BOOTSTRAP,
+    SNAPSHOT_ENV_VAR,
+    CreateOutcomeUnknownError,
+    SandboxSession,
+)
 
 HARBOR_TAG = "harbor"
 # Restores can grow a snapshot's CPU, memory and disk but not shrink them, so
@@ -72,16 +77,16 @@ async def _cleanup_images() -> int:
 
 async def _prepare(name: str) -> int:
     # Tagged like trial VMs so `sessions` and `cleanup` also see a leaked prepare VM.
-    sandbox = await AsyncSandbox.create(
-        name=name,
-        cpu_cores=BASE_CPUS,
-        memory_mb=BASE_MEMORY_MB,
-        disk_size_gb=BASE_DISK_GB,
-        max_duration=1800,
-        tags=[HARBOR_TAG],
-        wait=False,
-    )
+    session = SandboxSession()
     try:
+        sandbox = await session.create(
+            name=name,
+            cpu_cores=BASE_CPUS,
+            memory_mb=BASE_MEMORY_MB,
+            disk_size_gb=BASE_DISK_GB,
+            max_duration=1800,
+            tags=[HARBOR_TAG],
+        )
         await sandbox.wait_ready(timeout=300)
         result = await sandbox.exec("bash", "-c", DOCKER_BOOTSTRAP, timeout=900, privileged=True)
         if result.exit_code != 0 or result.timed_out:
@@ -96,11 +101,11 @@ async def _prepare(name: str) -> int:
         snapshot = await sandbox.snapshot(name=name)
         # Wait until the snapshot restores on any host, not just the one it was taken on.
         snapshot = await AsyncClient().snapshots.wait_durable(snapshot.id, timeout=900)
-    except (SandboxError, TimeoutError) as exc:
+    except (SandboxError, TimeoutError, CreateOutcomeUnknownError) as exc:
         print(f"Preparing the snapshot failed: {exc}")
         return 1
     finally:
-        await sandbox.close_if_open()
+        await session.close()
     print(f"Snapshot {snapshot.id} is ready. Use it with:\n")
     print(f"  export {SNAPSHOT_ENV_VAR}={snapshot.id}")
     return 0

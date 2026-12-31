@@ -1,6 +1,6 @@
 # luxor-harbor
 
-Run [Harbor](https://github.com/harbor-framework/harbor) agent evaluations on
+Run [Harbor](https://github.com/harbor-framework/harbor) 0.32 agent evaluations on
 [Luxor Sandbox](https://luxor.ai/docs/sandbox) VMs.
 
 Harbor runs coding-agent harnesses (Codex, OpenCode, Claude Code, mini-swe-agent,
@@ -16,6 +16,10 @@ export LUXOR_API_KEY=lx_...
 # Sanity check with the reference solution (no model needed)
 uv run harbor run -t hello-world/hello-world -e luxor_harbor:LuxorEnvironment --agent oracle
 ```
+
+The SDK is now `luxor-ai`. If you upgrade with pip, remove `tenki` first or use a
+fresh virtual environment. Both packages install `luxor_ai`, so uninstalling one
+after installing both breaks the other.
 
 ### Upgrading from 0.3
 
@@ -167,7 +171,8 @@ the tasks themselves, not the environment:
 
 ## Options
 
-Pass with `--ek key=value` or under `environment.kwargs` in a job config.
+Pass with `--ek key=value` on `harbor run`, `--environment-kwarg key=value` on
+`harbor trial start`, or under `environment.kwargs` in a job config.
 
 | Option                  | Default                                                     |                                                                                                     |
 | ----------------------- | ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
@@ -202,21 +207,22 @@ When any phase of a trial uses `network_mode = "allowlist"`, the task runs
 behind Harbor's egress-control sidecar, the same one Harbor's local Docker
 environment uses. The sidecar owns the network namespace of the task container
 and only lets TCP through to allowed hostnames (matched on TLS SNI or HTTP
-`Host`) and IP ranges; DNS and ICMP stay open. Every policy switch between the
+`Host`) and IP ranges. DNS is filtered by name, and outgoing pings require an
+allowed IP address or range. Every policy switch between the
 agent and verifier phases, `public` and `no-network` included, runs
 `network-policy` inside the sidecar.
 
 Single-container tasks that only use `public` and `no-network` don't start the
 sidecar: `no-network` takes the container off Docker's bridge, leaving only
-loopback.
+loopback up.
 
 Compose tasks start the sidecar, as a Compose service, whenever any phase uses
 `no-network` or `allowlist`. As in Harbor's Docker environment, `main` and
 every service that declares neither `network_mode` nor `networks` share its
 network namespace, so the policy covers all of them, and they reach each other
 on `localhost`. Services that declare their own networking keep it and are not
-restricted. Under `no-network` the sidecar still answers DNS and lets ICMP
-through, as in Harbor's Docker environment. Compose tasks that are always
+restricted. Their service names still resolve through the sidecar. Under
+`no-network` the sidecar blocks external DNS and pings. Compose tasks that are always
 `public` don't start the sidecar, and don't advertise runtime policy switches.
 
 The VM itself is not restricted, so `docker pull`, `docker build` and package
