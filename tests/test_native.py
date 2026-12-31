@@ -670,13 +670,15 @@ async def test_stop_retries_lookup_after_failed_template_create(tmp_path, monkey
 class Listing(Builds):
     """Stands in for AsyncClient's list and get, showing *vm* from the *shows_up*th list on."""
 
-    def __init__(self, vm=None, shows_up=1):
+    def __init__(self, vm=None, shows_up=1, errors=()):
         super().__init__()
-        self.vm, self.shows_up = vm, shows_up
+        self.vm, self.shows_up, self.errors = vm, shows_up, list(errors)
         self.listed: list[list[str]] = []
 
     async def list(self, *, tags):
         self.listed.append(tags)
+        if self.errors and (error := self.errors.pop(0)):
+            raise error
         return [self.vm] if self.vm and len(self.listed) >= self.shows_up else []
 
     async def get(self, sandbox_id):
@@ -701,6 +703,27 @@ async def test_create_with_a_lost_answer_finds_and_terminates_the_vm(
     assert shared == "harbor"
     assert len(own) <= 32
     assert listing.listed == [[own]] * shows_up
+
+
+async def test_auto_terminates_the_vm_of_a_lost_answer_before_docker(tmp_path, monkeypatch):
+    vm = SimpleNamespace(id="sess-5", close=AsyncMock())
+    listing = Listing(vm, errors=[UnavailableError("list failed")])
+    luxor = use(monkeypatch, Luxor([UnavailableError("reset")]), listing)
+    await native_env(tmp_path).start(force_build=False)
+    vm.close.assert_awaited_once()
+    assert luxor.kinds() == ["native", "docker"]
+
+
+@pytest.mark.parametrize("errors", [["x", "x", "x"], [None, None, "x"]])
+async def test_auto_does_not_use_docker_when_a_create_may_have_worked(
+    tmp_path, monkeypatch, errors
+):
+    listing = Listing(errors=[error and UnavailableError(error) for error in errors])
+    luxor = use(monkeypatch, Luxor([UnavailableError("reset")]), listing)
+    with pytest.raises(luxor_env.CreateOutcomeUnknownError) as failure:
+        await native_env(tmp_path).start(force_build=False)
+    assert luxor.kinds() == ["native"]
+    assert f"sandbox tagged {luxor.created[0]['tags'][1]}" in str(failure.value)
 
 
 async def test_create_that_hangs_is_looked_up_by_its_own_tag(tmp_path, monkeypatch):

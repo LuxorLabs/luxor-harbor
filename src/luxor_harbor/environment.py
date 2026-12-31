@@ -131,7 +131,7 @@ NATIVE_READY_TIMEOUT_SEC = 90
 START_MARGIN_SEC = 10
 MAX_CREATE_RETRY_WAIT_SEC = 30
 CREATE_TIMEOUT_SEC = 30
-FIND_TIMEOUT_SEC = 10
+FIND_TIMEOUT_SEC = 5
 FIND_DELAYS_SEC = (0, 1, 2)
 CLOSE_TIMEOUT_SEC = 4
 CLOSE_ATTEMPTS = 3
@@ -276,6 +276,10 @@ async def _finish(task: asyncio.Task[Any]) -> bool:
     return cancelled
 
 
+class CreateOutcomeUnknownError(RuntimeError):
+    """A create got no answer, and Luxor couldn't say whether a VM came of it."""
+
+
 class SandboxTerminationError(RuntimeError):
     """The session may still be running. Keep its handle for another attempt."""
 
@@ -323,28 +327,39 @@ class SandboxSession:
             raise
         except (TimeoutError, CommandTimeoutError, UnavailableError) as exc:
             # Luxor may have accepted the create, with only its answer lost.
-            self._failed_id = await self._find(create_tag)
-            if self._failed_id:
-                raise
-            raise type(exc)(
+            message = (
                 f"Luxor didn't answer the create request: {str(exc) or 'timed out'}. "
                 f"If a sandbox tagged {create_tag} is running, terminate it"
-            ) from exc
+            )
+            try:
+                self._failed_id = await self._find(create_tag)
+            except (SandboxError, TimeoutError):
+                raise CreateOutcomeUnknownError(message) from exc
+            if self._failed_id:
+                raise
+            raise type(exc)(message) from exc
         return self.sandbox
 
     async def _find(self, tag: str) -> str | None:
-        """The ID of the VM with *tag*, which can show up a moment after its create failed."""
-        try:
-            async with (
-                asyncio.timeout(FIND_TIMEOUT_SEC),
-                AsyncClient(base_url=self._base_url) as client,
-            ):
-                for delay in FIND_DELAYS_SEC:
-                    await asyncio.sleep(delay)
-                    if found := await client.list(tags=[tag]):
-                        return found[0].id
-        except (SandboxError, TimeoutError):
-            pass
+        """The ID of the VM with *tag*, which can show up a moment after its create failed.
+
+        None means that Luxor has no such VM. Raises if the last lookup failed.
+        """
+        failure: Exception | None = None
+        async with AsyncClient(base_url=self._base_url) as client:
+            for delay in FIND_DELAYS_SEC:
+                await asyncio.sleep(delay)
+                try:
+                    async with asyncio.timeout(FIND_TIMEOUT_SEC):
+                        found = await client.list(tags=[tag])
+                except (SandboxError, TimeoutError) as exc:
+                    failure = exc
+                    continue
+                if found:
+                    return found[0].id
+                failure = None
+        if failure:
+            raise failure
         return None
 
     async def _terminate(self) -> None:

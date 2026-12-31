@@ -9,7 +9,12 @@ from luxor_ai import AsyncClient, SandboxError
 
 from luxor_harbor import egress
 from luxor_harbor.dockerfile import TEMPLATE_PREFIX, TEMPLATE_TAG
-from luxor_harbor.environment import DOCKER_BOOTSTRAP, SNAPSHOT_ENV_VAR, SandboxSession
+from luxor_harbor.environment import (
+    DOCKER_BOOTSTRAP,
+    SNAPSHOT_ENV_VAR,
+    CreateOutcomeUnknownError,
+    SandboxSession,
+)
 
 HARBOR_TAG = "harbor"
 # Restores can grow a snapshot's CPU, memory and disk but not shrink them, so
@@ -96,7 +101,7 @@ async def _prepare(name: str) -> int:
         snapshot = await sandbox.snapshot(name=name)
         # Wait until the snapshot restores on any host, not just the one it was taken on.
         snapshot = await AsyncClient().snapshots.wait_durable(snapshot.id, timeout=900)
-    except (SandboxError, TimeoutError) as exc:
+    except (SandboxError, TimeoutError, CreateOutcomeUnknownError) as exc:
         print(f"Preparing the snapshot failed: {exc}")
         return 1
     finally:
