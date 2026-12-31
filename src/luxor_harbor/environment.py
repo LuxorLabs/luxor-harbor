@@ -78,12 +78,17 @@ from luxor_ai import (
     ContainerImageError,
     ContainerImageNotReadyError,
     CreateContainerImage,
+    InvalidStateError,
     QuotaExceededError,
     RateLimitedError,
     RegistryImageNotFoundError,
     SandboxError,
+    SessionNotFoundError,
+    SessionTerminatedError,
     TemplateBuildFailedError,
+    TemplateRuntimeFailedError,
     UnavailableError,
+    WaitReadyFailedError,
 )
 
 from luxor_harbor import egress
@@ -125,7 +130,9 @@ NATIVE_READY_TIMEOUT_SEC = 90
 # Harbor cuts start() off at build_timeout_sec; stop waiting just before, to say why.
 START_MARGIN_SEC = 10
 MAX_CREATE_RETRY_WAIT_SEC = 30
-CREATE_CANCEL_GRACE_SEC = 30
+CREATE_TIMEOUT_SEC = 30
+CLOSE_TIMEOUT_SEC = 4
+CLOSE_ATTEMPTS = 3
 BOOTSTRAP_TIMEOUT_SEC = 600
 CONTAINER_START_TIMEOUT_SEC = 120
 TRANSFER_TIMEOUT_SEC = 600
@@ -256,6 +263,99 @@ def _image_tag(environment_name: str) -> str:
     return f"hb__{name or 'task'}"
 
 
+class SandboxTerminationError(RuntimeError):
+    """The session may still be running. Keep its handle for another attempt."""
+
+
+class SandboxSession:
+    """Own a trial or prepare VM from admission until Luxor accepts its termination."""
+
+    def __init__(self, base_url: str | None = None):
+        self.sandbox: AsyncSandbox | None = None
+        self._failed_id: str | None = None
+        self._base_url = base_url
+
+    @property
+    def id(self) -> str | None:
+        return self.sandbox.id if self.sandbox is not None else self._failed_id
+
+    async def create(self, **kwargs: Any) -> AsyncSandbox:
+        if self.id:
+            raise RuntimeError(f"Luxor session {self.id} has not been terminated.")
+        # Shield only the admission RPC, not readiness or waits for workspace capacity.
+        # Even on cancellation, collect the handle (or the error carrying it) for cleanup.
+        task = asyncio.create_task(self._admit(**kwargs))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            while not task.done():
+                try:
+                    await asyncio.wait({task})
+                except asyncio.CancelledError:
+                    continue
+            if not task.cancelled():
+                task.exception()
+            raise
+
+    async def _admit(self, **kwargs: Any) -> AsyncSandbox:
+        try:
+            async with asyncio.timeout(CREATE_TIMEOUT_SEC):
+                self.sandbox = await AsyncSandbox.create(wait=False, allow_inbound=False, **kwargs)
+        except WaitReadyFailedError as exc:
+            self.sandbox = exc.sandbox
+            raise
+        except TemplateRuntimeFailedError as exc:
+            # This error carries SandboxInfo, not a live SDK handle.
+            if exc.sandbox is not None:
+                self._failed_id = exc.sandbox.id
+            raise
+        return self.sandbox
+
+    async def _terminate(self) -> None:
+        if self.sandbox is not None:
+            await self._close(self.sandbox)
+        elif self._failed_id:
+            async with AsyncClient(base_url=self._base_url) as client:
+                await self._close(await client.get(self._failed_id))
+
+    async def _close(self, sandbox: AsyncSandbox) -> None:
+        try:
+            if self._failed_id:
+                await sandbox.close()
+            else:
+                await sandbox.close_if_open()
+        except InvalidStateError:
+            # A previous terminate may have succeeded after its request timed out.
+            if (await sandbox.refresh()).state not in {"TERMINATING", "TERMINATED"}:
+                raise
+
+    async def close(self) -> None:
+        if not self.id:
+            return
+        try:
+            await self._close_with_retries()
+        except Exception as exc:
+            raise SandboxTerminationError(
+                f"Failed to terminate Luxor session {self.id}: {exc}. "
+                f"Run: luxor sandbox terminate {self.id}"
+            ) from exc
+        self.sandbox = None
+        self._failed_id = None
+
+    async def _close_with_retries(self) -> None:
+        for attempt in range(CLOSE_ATTEMPTS):
+            try:
+                async with asyncio.timeout(CLOSE_TIMEOUT_SEC):
+                    await self._terminate()
+                break
+            except (SessionTerminatedError, SessionNotFoundError):
+                break
+            except (TimeoutError, CommandTimeoutError, UnavailableError, RateLimitedError):
+                if attempt + 1 == CLOSE_ATTEMPTS:
+                    raise
+                await asyncio.sleep(0.25 * (attempt + 1))
+
+
 class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
     """Runs a Harbor task on a Luxor VM, booted from the task's image where possible.
 
@@ -317,9 +417,8 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         self._disk_size_gb_override = disk_size_gb
         self._max_duration_sec = int(max_duration_sec)
         self._base_url = base_url
-        self._sandbox: AsyncSandbox | None = None
+        self._session = SandboxSession(base_url)
         self._harbor_dir: str | None = None
-        self._native: NativeContainer | None = None
         self._native: NativeContainer | None = None
         self._image_preparing = False
         self._start_deadline = math.inf
@@ -462,8 +561,23 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
 
     # ── Lifecycle ────────────────────────────────────────────────────────
 
+    @property
+    def _sandbox(self) -> AsyncSandbox | None:
+        return self._session.sandbox
+
     @override
     async def start(self, force_build: bool) -> None:
+        try:
+            await self._start(force_build)
+        except SandboxTerminationError:
+            # The fallback already spent the cleanup budget. Harbor can retry in stop().
+            raise
+        except (Exception, asyncio.CancelledError):
+            # Not every caller gets as far as stop() after a failed start.
+            await self.stop(delete=True)
+            raise
+
+    async def _start(self, force_build: bool) -> None:
         budget = self.task_env_config.build_timeout_sec - START_MARGIN_SEC
         self._start_deadline = asyncio.get_running_loop().time() + budget
         if not await self._start_native(force_build):
@@ -524,7 +638,6 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                 "meanwhile. Pass --ek runtime=native to wait for it instead."
             )
         except (SandboxError, NativeUnsupportedError, TimeoutError) as exc:
-            await self._discard_sandbox()
             message = _boot_failure(label, exc)
             if not _docker_can_run(exc):
                 if isinstance(exc, TemplateBuildFailedError):
@@ -534,6 +647,7 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                 raise SandboxBuildFailedError(
                     f"{message}\nPass --ek runtime=auto to run it in Docker instead."
                 ) from exc
+            await self._discard_sandbox()
             # A workspace limit is the same for every trial of a job; warn about it once.
             level = logging.INFO if str(exc) in _reported_fallbacks else logging.WARNING
             _reported_fallbacks.add(str(exc))
@@ -621,25 +735,24 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
 
     @override
     async def stop(self, delete: bool) -> None:
-        sandbox = self._sandbox
-        if sandbox is None:
+        session_id = self._session.id
+        if not session_id:
             return
         if not delete:
             self.logger.warning(
-                f"Leaving Luxor session {sandbox.id} running because delete=False; "
+                f"Leaving Luxor session {session_id} running because delete=False; "
                 f"it terminates after max_duration_sec={self._max_duration_sec}."
             )
             return
-        await self._discard_sandbox()
+        try:
+            await self._discard_sandbox()
+        except SandboxTerminationError as exc:
+            self.logger.warning(str(exc))
 
     async def _discard_sandbox(self) -> None:
-        sandbox, self._sandbox, self._native = self._sandbox, None, None
-        if sandbox is None:
-            return
-        try:
-            await sandbox.close_if_open()
-        except Exception as exc:
-            self.logger.warning(f"Failed to terminate Luxor session {sandbox.id}: {exc}")
+        # Don't start a replacement if the first VM might still be running.
+        await self._session.close()
+        self._native = None
 
     def _endpoint_kwargs(self) -> dict[str, str]:
         return {"base_url": self._base_url} if self._base_url else {}
@@ -660,7 +773,6 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                 "harbor_runtime": Runtime.NATIVE if native else Runtime.DOCKER,
             },
             "tags": ["harbor"],
-            "wait": False,
             **self._endpoint_kwargs(),
         }
         if container_image:
@@ -675,25 +787,16 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         elif self._snapshot_id:
             create_kwargs["snapshot_id"] = self._snapshot_id
 
-        # A cancelled trial still runs stop(); keep the handle so it can terminate the VM.
-        create_task = asyncio.create_task(self._create_when_there_is_room(create_kwargs))
-        try:
-            self._sandbox = await asyncio.shield(create_task)
-        except asyncio.CancelledError:
-            try:
-                self._sandbox = await asyncio.wait_for(create_task, CREATE_CANCEL_GRACE_SEC)
-            except BaseException:
-                create_task.cancel()
-            raise
-        self.logger.debug(f"Created Luxor session {self._sandbox.id}")
+        sandbox = await self._create_when_there_is_room(create_kwargs)
+        self.logger.debug(f"Created Luxor session {sandbox.id}")
         if not native:
-            await self._sandbox.wait_ready(timeout=READY_TIMEOUT_SEC)
+            await sandbox.wait_ready(timeout=READY_TIMEOUT_SEC)
             return
         limit = NATIVE_READY_TIMEOUT_SEC if self._runtime is Runtime.AUTO else READY_TIMEOUT_SEC
         # Preparing the image may have used most of Harbor's start timeout.
         remaining = self._start_deadline - asyncio.get_running_loop().time()
         try:
-            await self._sandbox.wait_ready(timeout=max(min(limit, remaining), 1))
+            await sandbox.wait_ready(timeout=max(min(limit, remaining), 1))
         except (SandboxError, TimeoutError) as exc:
             raise NativeUnsupportedError(f"the VM did not become ready: {exc}") from exc
 
@@ -702,7 +805,7 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         loop = asyncio.get_running_loop()
         for attempt in itertools.count(1):
             try:
-                return await AsyncSandbox.create(**create_kwargs)
+                return await self._session.create(**create_kwargs)
             except SandboxError as exc:
                 # Jittered, so waiting trials don't retry in lockstep.
                 delay = random.uniform(1, min(2**attempt, MAX_CREATE_RETRY_WAIT_SEC))

@@ -5,6 +5,7 @@ import subprocess
 import tarfile
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -12,9 +13,11 @@ from harbor.environments.base import ExecResult, SandboxBuildFailedError
 from harbor.models.task.config import NetworkMode, NetworkPolicy
 from luxor_ai import (
     CapacityUnavailableError,
+    CommandTimeoutError,
     ContainerImageNotReadyError,
     ContainerImagePullFailedError,
     ContainerImageTooLargeError,
+    InvalidStateError,
     QuotaExceededError,
     RateLimitedError,
     RegistryImageNotFoundError,
@@ -23,7 +26,9 @@ from luxor_ai import (
     TemplateBuildFailedError,
     TemplateExistsError,
     TemplateNotFoundError,
+    TemplateRuntimeFailedError,
     UnavailableError,
+    WaitReadyFailedError,
 )
 from test_environment import (  # noqa: F401
     COMPOSE_YAML,
@@ -550,8 +555,121 @@ async def test_cancelled_native_start_keeps_the_vm_for_cleanup(tmp_path, monkeyp
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    await env.stop(delete=True)
     assert luxor.sandboxes[0].closed
+    await env.stop(delete=True)
+
+
+# ── Session cleanup ─────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("error", [TimeoutError(), CommandTimeoutError("deadline exceeded")])
+async def test_auto_waits_for_termination_before_falling_back(tmp_path, monkeypatch, error):
+    vm = NativeVM()
+    vm.ready_error = TimeoutError("not ready")
+    vm.close_if_open = AsyncMock(side_effect=[error, InvalidStateError("already terminating")])
+    vm.refresh = AsyncMock(return_value=SimpleNamespace(state="TERMINATING"))
+    luxor = use(monkeypatch, Luxor(vm=lambda: vm))
+    env = native_env(tmp_path)
+    await env.start(force_build=False)
+    assert luxor.kinds() == ["native", "docker"]
+    assert vm.close_if_open.await_count == 2
+    vm.refresh.assert_awaited_once()
+    await env.stop(delete=True)
+    assert luxor.sandboxes[1].closed
+
+
+async def test_failed_termination_blocks_fallback_and_stop_can_retry(tmp_path, monkeypatch, caplog):
+    vm = NativeVM()
+    vm.ready_error = TimeoutError("not ready")
+    vm.close_if_open = AsyncMock(side_effect=CommandTimeoutError("deadline exceeded"))
+    luxor = use(monkeypatch, Luxor(vm=lambda: vm))
+    env = native_env(tmp_path)
+    with pytest.raises(luxor_env.SandboxTerminationError, match="deadline exceeded"):
+        await env.start(force_build=False)
+    assert luxor.kinds() == ["native"]
+    assert env._sandbox is vm
+    assert vm.close_if_open.await_count == luxor_env.CLOSE_ATTEMPTS
+
+    vm.close_if_open.side_effect = InvalidStateError("busy")
+    vm.refresh = AsyncMock(return_value=SimpleNamespace(state="RUNNING"))
+    caplog.clear()
+    await env.stop(delete=True)
+    assert f"luxor sandbox terminate {vm.id}" in caplog.text
+    assert env._sandbox is vm
+
+    vm.close_if_open.reset_mock(side_effect=True)
+    await env.stop(delete=True)
+    await env.stop(delete=True)
+    vm.close_if_open.assert_awaited_once()
+    assert env._sandbox is None
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_failed_create_keeps_the_admitted_vm_even_on_cancellation(
+    tmp_path, monkeypatch, cancel
+):
+    vm = FakeSandbox()
+    admitted = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def create(**kwargs):
+        admitted.set()
+        await finish.wait()
+        raise WaitReadyFailedError("not ready", vm)
+
+    monkeypatch.setattr(FakeSandbox, "create", create)
+    env = make_env(tmp_path)
+    task = asyncio.create_task(env.start(force_build=False))
+    await admitted.wait()
+    if cancel:
+        task.cancel()
+    finish.set()
+    with pytest.raises(asyncio.CancelledError if cancel else WaitReadyFailedError):
+        await task
+    assert vm.closed
+    assert env._sandbox is None
+
+
+@pytest.mark.parametrize("with_info", [True, False])
+async def test_failed_template_create_only_returns_session_info(tmp_path, monkeypatch, with_info):
+    vm = SimpleNamespace(id="sess-2", close=AsyncMock())
+    info = SimpleNamespace(id=vm.id) if with_info else None
+    builds = Builds()
+    builds.get = AsyncMock(return_value=vm)
+    use(monkeypatch, Luxor([TemplateRuntimeFailedError("failed", info)]), builds)
+    env = native_env(tmp_path, env_kwargs={"base_url": "https://eu.example"})
+    with pytest.raises(TemplateRuntimeFailedError):
+        await env.start(force_build=False)
+    if with_info:
+        builds.get.assert_awaited_once_with(vm.id)
+        assert builds.client_kwargs == [{"base_url": "https://eu.example"}]
+        vm.close.assert_awaited_once()
+    else:
+        builds.get.assert_not_awaited()
+
+
+async def test_stop_retries_lookup_after_failed_template_create(tmp_path, monkeypatch, caplog):
+    info = SimpleNamespace(id="sess-3")
+    vm = SimpleNamespace(close=AsyncMock())
+    builds = Builds()
+    builds.get = AsyncMock(side_effect=[SandboxError("failed lookup"), vm])
+    use(monkeypatch, Luxor([TemplateRuntimeFailedError("template failed", info)]), builds)
+    env = native_env(tmp_path)
+    with pytest.raises(TemplateRuntimeFailedError):
+        await env.start(force_build=False)
+    assert "luxor sandbox terminate sess-3" in caplog.text
+    await env.stop(delete=True)
+    await env.stop(delete=True)
+    vm.close.assert_awaited_once()
+
+
+async def test_prepare_cleans_up_an_admitted_session(monkeypatch):
+    vm = FakeSandbox()
+    monkeypatch.setattr(
+        FakeSandbox, "create", AsyncMock(side_effect=WaitReadyFailedError("not ready", vm))
+    )
+    assert await cli._prepare("test") == 1
+    assert vm.closed
 
 
 # ── Dockerfile tasks ─────────────────────────────────────────────────────
