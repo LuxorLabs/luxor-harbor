@@ -131,6 +131,8 @@ NATIVE_READY_TIMEOUT_SEC = 90
 START_MARGIN_SEC = 10
 MAX_CREATE_RETRY_WAIT_SEC = 30
 CREATE_TIMEOUT_SEC = 30
+FIND_TIMEOUT_SEC = 10
+FIND_DELAYS_SEC = (0, 1, 2)
 CLOSE_TIMEOUT_SEC = 4
 CLOSE_ATTEMPTS = 3
 BOOTSTRAP_TIMEOUT_SEC = 600
@@ -263,6 +265,17 @@ def _image_tag(environment_name: str) -> str:
     return f"hb__{name or 'task'}"
 
 
+async def _finish(task: asyncio.Task[Any]) -> bool:
+    """Wait until *task* ends, even if the caller is cancelled. Returns whether it was."""
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError:
+            cancelled = True
+    return cancelled
+
+
 class SandboxTerminationError(RuntimeError):
     """The session may still be running. Keep its handle for another attempt."""
 
@@ -288,19 +301,18 @@ class SandboxSession:
         try:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
-            while not task.done():
-                try:
-                    await asyncio.wait({task})
-                except asyncio.CancelledError:
-                    continue
+            await _finish(task)
             if not task.cancelled():
                 task.exception()
             raise
 
-    async def _admit(self, **kwargs: Any) -> AsyncSandbox:
+    async def _admit(self, *, tags: Sequence[str] = (), **kwargs: Any) -> AsyncSandbox:
+        create_tag = f"harbor-{uuid4().hex[:24]}"  # Luxor allows 32 characters.
         try:
             async with asyncio.timeout(CREATE_TIMEOUT_SEC):
-                self.sandbox = await AsyncSandbox.create(wait=False, allow_inbound=False, **kwargs)
+                self.sandbox = await AsyncSandbox.create(
+                    wait=False, allow_inbound=False, tags=[*tags, create_tag], **kwargs
+                )
         except WaitReadyFailedError as exc:
             self.sandbox = exc.sandbox
             raise
@@ -309,7 +321,31 @@ class SandboxSession:
             if exc.sandbox is not None:
                 self._failed_id = exc.sandbox.id
             raise
+        except (TimeoutError, CommandTimeoutError, UnavailableError) as exc:
+            # Luxor may have accepted the create, with only its answer lost.
+            self._failed_id = await self._find(create_tag)
+            if self._failed_id:
+                raise
+            raise type(exc)(
+                f"Luxor didn't answer the create request: {str(exc) or 'timed out'}. "
+                f"If a sandbox tagged {create_tag} is running, terminate it"
+            ) from exc
         return self.sandbox
+
+    async def _find(self, tag: str) -> str | None:
+        """The ID of the VM with *tag*, which can show up a moment after its create failed."""
+        try:
+            async with (
+                asyncio.timeout(FIND_TIMEOUT_SEC),
+                AsyncClient(base_url=self._base_url) as client,
+            ):
+                for delay in FIND_DELAYS_SEC:
+                    await asyncio.sleep(delay)
+                    if found := await client.list(tags=[tag]):
+                        return found[0].id
+        except (SandboxError, TimeoutError):
+            pass
+        return None
 
     async def _terminate(self) -> None:
         if self.sandbox is not None:
@@ -574,7 +610,11 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             raise
         except (Exception, asyncio.CancelledError):
             # Not every caller gets as far as stop() after a failed start.
-            await self.stop(delete=True)
+            cleanup = asyncio.create_task(self.stop(delete=True))
+            cancelled = await _finish(cleanup)
+            cleanup.result()
+            if cancelled:
+                raise asyncio.CancelledError from None
             raise
 
     async def _start(self, force_build: bool) -> None:

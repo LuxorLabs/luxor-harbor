@@ -165,10 +165,14 @@ class Builds:
         if self.error:
             raise self.error
 
+    async def list(self, *, tags):
+        return []
+
 
 def use(monkeypatch, luxor: Luxor, builds: Builds | None = None) -> Luxor:
     monkeypatch.setattr(luxor_env, "AsyncSandbox", luxor)
     monkeypatch.setattr(luxor_env, "AsyncClient", builds or Builds())
+    monkeypatch.setattr(luxor_env, "FIND_DELAYS_SEC", (0, 0, 0))
     return luxor
 
 
@@ -206,7 +210,7 @@ async def test_prepared_image_boots_as_the_vm(tmp_path, monkeypatch):
     assert kwargs["container_image"].fail_if_not_ready
     assert (kwargs["cpu_cores"], kwargs["memory_mb"]) == (2, 2048)
     assert kwargs["disk_size_gb"] == 20
-    assert kwargs["tags"] == ["harbor"]
+    assert kwargs["tags"][0] == "harbor"
     assert kwargs["metadata"]["harbor_runtime"] == "native"
     assert not any("docker" in str(argv) for argv in luxor.sandboxes[0].argvs())
 
@@ -661,6 +665,84 @@ async def test_stop_retries_lookup_after_failed_template_create(tmp_path, monkey
     await env.stop(delete=True)
     await env.stop(delete=True)
     vm.close.assert_awaited_once()
+
+
+class Listing(Builds):
+    """Stands in for AsyncClient's list and get, showing *vm* from the *shows_up*th list on."""
+
+    def __init__(self, vm=None, shows_up=1):
+        super().__init__()
+        self.vm, self.shows_up = vm, shows_up
+        self.listed: list[list[str]] = []
+
+    async def list(self, *, tags):
+        self.listed.append(tags)
+        return [self.vm] if self.vm and len(self.listed) >= self.shows_up else []
+
+    async def get(self, sandbox_id):
+        assert sandbox_id == self.vm.id
+        return self.vm
+
+
+@pytest.mark.parametrize("shows_up", [1, 2])
+@pytest.mark.parametrize("error", [CommandTimeoutError("deadline"), UnavailableError("reset")])
+async def test_create_with_a_lost_answer_finds_and_terminates_the_vm(
+    tmp_path, monkeypatch, error, shows_up
+):
+    vm = SimpleNamespace(id="sess-4", close=AsyncMock())
+    listing = Listing(vm, shows_up)
+    luxor = use(monkeypatch, Luxor([error]), listing)
+    env = native_env(tmp_path, runtime="native")
+    with pytest.raises(Exception, match=str(error)):
+        await env.start(force_build=False)
+    vm.close.assert_awaited_once()
+    assert env._session.id is None
+    shared, own = luxor.created[0]["tags"]
+    assert shared == "harbor"
+    assert len(own) <= 32
+    assert listing.listed == [[own]] * shows_up
+
+
+async def test_create_that_hangs_is_looked_up_by_its_own_tag(tmp_path, monkeypatch):
+    class Hangs(Luxor):
+        async def create(self, **kwargs):
+            self.created.append(kwargs)
+            await asyncio.sleep(60)
+
+    monkeypatch.setattr(luxor_env, "CREATE_TIMEOUT_SEC", 0.01)
+    monkeypatch.setattr(luxor_env, "FIND_TIMEOUT_SEC", 0.05)
+    luxor = use(monkeypatch, Hangs(), Listing())
+    env = native_env(tmp_path)
+    with pytest.raises(TimeoutError) as failure:
+        await env.start(force_build=False)
+    message = str(failure.value)
+    assert "timed out" in message and f"tagged {luxor.created[0]['tags'][1]}" in message
+
+
+async def test_second_cancellation_does_not_interrupt_cleanup(tmp_path, monkeypatch):
+    closing, finish = asyncio.Event(), asyncio.Event()
+
+    class Slow(NativeVM):
+        async def wait_ready(self, timeout):
+            await asyncio.sleep(60)
+
+        async def close_if_open(self):
+            closing.set()
+            await finish.wait()
+            await super().close_if_open()
+
+    luxor = use(monkeypatch, Luxor(vm=Slow))
+    env = native_env(tmp_path)
+    task = asyncio.create_task(env.start(force_build=False))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    await closing.wait()
+    task.cancel()
+    await asyncio.sleep(0)
+    finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert luxor.sandboxes[0].closed
 
 
 async def test_prepare_cleans_up_an_admitted_session(monkeypatch):

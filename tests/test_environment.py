@@ -287,7 +287,7 @@ async def test_prebuilt_image_is_pulled_not_built(tmp_path):
     assert run[-4:] == ["alexgshaw/task:1", "sh", "-c", "sleep infinity"]
     assert FakeSandbox.create_kwargs["cpu_cores"] == 1
     assert FakeSandbox.create_kwargs["memory_mb"] == 2048
-    assert FakeSandbox.create_kwargs["tags"] == ["harbor"]
+    assert FakeSandbox.create_kwargs["tags"][0] == "harbor"
     assert FakeSandbox.create_kwargs["name"] == "my-task-abc123-env"
 
 
