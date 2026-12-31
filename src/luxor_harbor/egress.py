@@ -175,7 +175,7 @@ def run_sidecar_argv(policy: NetworkPolicy, *, name: str = SIDECAR_CONTAINER) ->
 
 def network_args(*, name: str = SIDECAR_CONTAINER) -> list[str]:
     """``docker run`` flags that put a task container behind the sidecar."""
-    return ["--network", f"container:{name}"]
+    return ["--network", f"container:{name}", "--cap-drop", "NET_RAW"]
 
 
 def ready_check_script(*, name: str = SIDECAR_CONTAINER) -> str:
@@ -212,7 +212,7 @@ def apply_policy_argv(policy: NetworkPolicy, *, name: str = SIDECAR_CONTAINER) -
 # ── Compose ─────────────────────────────────────────────────────────────
 
 
-def controlled_services(compose_paths: Iterable[Path]) -> list[str]:
+def service_overrides(compose_paths: Iterable[Path]) -> dict[str, Any]:
     """Services to route through the sidecar, chosen as Harbor's Docker environment does.
 
     That is ``main`` and every service in the task's Compose files that
@@ -233,19 +233,21 @@ def controlled_services(compose_paths: Iterable[Path]) -> list[str]:
             )
             explicit[name] = explicit.get(name, False) or declares
     explicit.setdefault(MAIN_SERVICE_NAME, False)
-    return [
-        name for name, declares in explicit.items() if not declares and name != SIDECAR_CONTAINER
-    ]
-
-
-def services_override(services: Iterable[str]) -> dict[str, Any]:
-    """Compose override that puts *services* in the sidecar's namespace once it is ready."""
-    return {
-        "services": {
-            name: {
-                "network_mode": f"service:{SIDECAR_CONTAINER}",
-                "depends_on": {SIDECAR_CONTAINER: {"condition": "service_healthy"}},
-            }
-            for name in services
+    explicit.pop(SIDECAR_CONTAINER, None)
+    services: dict[str, Any] = {
+        name: {
+            "network_mode": f"service:{SIDECAR_CONTAINER}",
+            "depends_on": {SIDECAR_CONTAINER: {"condition": "service_healthy"}},
+            # Only the sidecar should be able to mark its traffic as exempt.
+            "cap_drop": ["NET_RAW"],
         }
+        for name, declares in explicit.items()
+        if not declares
     }
+    # Services that keep their own networking still need to resolve by name.
+    internal = [name for name, declares in explicit.items() if declares]
+    if services and internal:
+        services[SIDECAR_CONTAINER] = {
+            "environment": {"EGRESS_CONTROL_INTERNAL_HOSTS": " ".join(internal)}
+        }
+    return services

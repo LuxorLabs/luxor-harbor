@@ -393,7 +393,8 @@ class LuxorEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
 
     @classmethod
     @override
-    def preflight(cls) -> None:
+    def preflight(cls, kwargs: dict[str, Any] | None = None) -> None:
+        super().preflight(kwargs)
         if _env_credential() is None:
             raise SystemExit(
                 "Luxor requires LUXOR_API_KEY (or LUXOR_AUTH_TOKEN) holding a key that "
@@ -1093,7 +1094,7 @@ class _LuxorCompose(DinDComposeOps):
         # Harbor passes every policy a trial will switch to, so a stack that is
         # always public runs without the egress-control sidecar.
         self._egress = env._egress_sidecar
-        self._egress_services: list[str] = []
+        self._egress_services: dict[str, Any] = {}
 
     # ── DinDComposeOps primitives ────────────────────────────────────────
 
@@ -1243,7 +1244,7 @@ class _LuxorCompose(DinDComposeOps):
                 )
                 if self._egress_services:
                     (root / egress.SERVICES_COMPOSE_NAME).write_text(
-                        json.dumps(egress.services_override(self._egress_services), indent=2)
+                        json.dumps({"services": self._egress_services}, indent=2)
                     )
             await self._stage_dir_to_host(root, env._compose_dir)
 
@@ -1258,7 +1259,7 @@ class _LuxorCompose(DinDComposeOps):
             force_build=force_build,
         )
         if self._egress:
-            self._egress_services = egress.controlled_services(self._user_compose_paths())
+            self._egress_services = egress.service_overrides(self._user_compose_paths())
         volumes = self._volumes()
         self._compose_env = self._compose_env_vars(volumes)
         await self._stage_compose_files(volumes)

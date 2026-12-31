@@ -7,8 +7,9 @@
 #
 # Replace `your-model-id` below with the model under test. The `openai/` prefix
 # means "OpenAI-compatible API"; each harness reads OPENAI_BASE_URL to reach it.
+schema_version: 2
 jobs_dir: jobs/harness-matrix
-n_attempts: 1
+n_samples: 1
 n_concurrent_trials: 16
 
 environment:

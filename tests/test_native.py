@@ -327,7 +327,7 @@ def test_invalid_options_are_rejected(tmp_path):
     with pytest.raises(ValueError, match="Unknown option 'zzz'. Luxor's options are runtime, "):
         native_env(tmp_path / "e", env_kwargs={"zzz": 1})
     # Harbor's own arguments pass.
-    native_env(tmp_path / "f", env_kwargs={"auto_mounting": False, "stream": False})
+    native_env(tmp_path / "f", env_kwargs={"auto_mounting": False, "enable_ssh": False})
     with pytest.raises(ValueError, match="registry_credential needs"):
         native_env(tmp_path / "b", runtime="docker", env_kwargs={"registry_credential": CREDENTIAL})
 
