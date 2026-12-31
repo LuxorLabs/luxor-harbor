@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.14'",
@@ -1108,12 +1108,31 @@ wheels = [
 ]
 
 [[package]]
+name = "luxor-ai"
+version = "1.15.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "grpcio" },
+    { name = "protobuf" },
+    { name = "websocket-client" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/aa/ec/da3b3e99b718e6ea4917b15124102f1fd5824b4ed34950821c1757109ef3/luxor_ai-1.15.0.tar.gz", hash = "sha256:26bbd18151ea111ded1101e897ce1311626de00adfe52c086660e5a2b376863d", size = 527723, upload-time = "2026-12-29T08:19:59.32Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/00/30/962f0f4a9fc2fc2922c7ca6a182547b96798aadb0b6d6aa8a55678d5d914/luxor_ai-1.15.0-py3-none-any.whl", hash = "sha256:d4daeaf92b0f8097304b7f59fe865892c4f8bfe330a886d8074b96d7ba59da8f", size = 325123, upload-time = "2026-12-29T08:19:57.801Z" },
+]
+
+[package.optional-dependencies]
+async = [
+    { name = "websockets" },
+]
+
+[[package]]
 name = "luxor-harbor"
 version = "0.4.0"
 source = { editable = "." }
 dependencies = [
     { name = "harbor" },
-    { name = "tenki", extra = ["async"] },
+    { name = "luxor-ai", extra = ["async"] },
 ]
 
 [package.dev-dependencies]
@@ -1126,7 +1145,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "harbor", specifier = ">=0.25.0,<0.26" },
-    { name = "tenki", extras = ["async"], specifier = ">=1.14.1,<2" },
+    { name = "luxor-ai", extras = ["async"], specifier = ">=1.15.0,<2" },
 ]
 
 [package.metadata.requires-dev]
@@ -2239,25 +2258,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/47/c6/ee486fd809e357697ee8a44d3d69222b344920433d3b6666ccd9b374630c/tenacity-9.1.4.tar.gz", hash = "sha256:adb31d4c263f2bd041081ab33b498309a57c77f9acf2db65aadf0898179cf93a", size = 49413, upload-time = "2026-02-07T10:45:33.841Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/d7/c1/eb8f9debc45d3b7918a32ab756658a0904732f75e555402972246b0b8e71/tenacity-9.1.4-py3-none-any.whl", hash = "sha256:6095a360c919085f28c6527de529e76a06ad89b23659fa881ae0649b867a9d55", size = 28926, upload-time = "2026-02-07T10:45:32.24Z" },
-]
-
-[[package]]
-name = "tenki"
-version = "1.14.2"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "grpcio" },
-    { name = "protobuf" },
-    { name = "websocket-client" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/67/c5/bcebec4d0cb2175e4334142accd339d5457a9215e42bb2ffc273fe4e6a9d/tenki-1.14.2.tar.gz", hash = "sha256:5c368113078fbc6390abf37dc3e0dfd0b983e2c8fbabdebb7d381fa66b826aae", size = 552080, upload-time = "2026-12-28T08:47:06.918Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/69/1b/d8336c8339c7b1ad88fd7e154ae96ad8d1562c32b6f540f86fdfa63746ac/tenki-1.14.2-py3-none-any.whl", hash = "sha256:34a41fde2e30e0867825a5bc3ad4727ba01afdc733afe64fc54fd82e459d0ebe", size = 315798, upload-time = "2026-12-28T08:47:05.369Z" },
-]
-
-[package.optional-dependencies]
-async = [
-    { name = "websockets" },
 ]
 
 [[package]]

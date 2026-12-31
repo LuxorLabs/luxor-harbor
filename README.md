@@ -17,6 +17,10 @@ export LUXOR_API_KEY=lx_...
 uv run harbor run -t hello-world/hello-world -e luxor_harbor:LuxorEnvironment --agent oracle
 ```
 
+The SDK is now `luxor-ai`. If you upgrade with pip, remove `tenki` first or use a
+fresh virtual environment. Both packages install `luxor_ai`, so uninstalling one
+after installing both breaks the other.
+
 ### Upgrading from 0.3
 
 Single-container tasks now [boot their image directly](#booting-the-image-directly)
